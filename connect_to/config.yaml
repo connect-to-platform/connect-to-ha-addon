@@ -13,12 +13,10 @@ init: false
 
 privileged:
   - NET_ADMIN
-kernel_modules:
-  - wireguard
+kernel_modules: true
 
 host_network: false
 ingress: false
-map: []
 
 options:
   activation_code: ""
@@ -36,5 +34,4 @@ schema:
     - str
   keepalive: int(5,120)
 
-backup: config
 homeassistant: "2022.1.0"
