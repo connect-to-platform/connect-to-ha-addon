@@ -58,7 +58,7 @@ def validate_options(opts):
     code = str(opts.get("activation_code", "")).strip().upper()
     if not HOST_RE.fullmatch(endpoint):
         raise ValueError("endpoint moet een hostnaam zijn, zonder poort of URL")
-    if not KEY_RE.fullmatch(key):
+    if key and not KEY_RE.fullmatch(key):
         raise ValueError("server_public_key is geen geldige WireGuard-sleutel")
     if code and not CODE_RE.fullmatch(code):
         raise ValueError("activatiecode heeft 16 tekens uit A-Z en 2-7")
