@@ -1,0 +1,38 @@
+{
+  "name": "Connect-To",
+  "version": "0.2.0",
+  "slug": "connect_to",
+  "description": "Zelfstandige WireGuard-client voor uitsluitend de eigen Home Assistant",
+  "url": "https://connect-to.nl",
+  "arch": ["aarch64", "amd64"],
+  "init": false,
+  "startup": "application",
+  "boot": "auto",
+  "options": {
+    "activation_code": "",
+    "endpoint": "",
+    "server_public_key": "",
+    "allowed_ips": [],
+    "keepalive": 25
+  },
+  "schema": {
+    "activation_code": "str",
+    "endpoint": "str",
+    "server_public_key": "str",
+    "allowed_ips": ["str"],
+    "keepalive": "int(5,120)"
+  },
+  "ports": {},
+  "ports_description": {},
+  "host_network": false,
+  "privileged": ["NET_ADMIN"],
+  "kernel_modules": ["wireguard"],
+  "apparmor": true,
+  "ingress": false,
+  "panel": true,
+  "panel_icon": "mdi:shield-link-variant",
+  "panel_title": "Connect-To",
+  "map": [],
+  "backup": "config",
+  "watchdog": "http://[HOST]:[PORT:8080]/healthz"
+}
