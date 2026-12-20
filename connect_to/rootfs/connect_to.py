@@ -23,11 +23,32 @@ CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 KEY_RE  = re.compile(r"^[A-Za-z0-9+/]{42}=$")
 
-ADDON_VERSION = "0.2.1"
+ADDON_VERSION = "0.2.2"
 
 
 def log(msg):
     print(f"[connect-to] {msg}", flush=True)
+
+
+def log_exc(context, exc):
+    """Log een uitzondering met type en detail."""
+    import urllib.error, ssl
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLError):
+            log(f"{context}: TLS/SSL fout — {reason.reason} (is het certificaat geldig?)")
+        elif isinstance(reason, socket.gaierror):
+            log(f"{context}: DNS-resolutie mislukt voor {reason}")
+        elif isinstance(reason, ConnectionRefusedError):
+            log(f"{context}: verbinding geweigerd (is de server bereikbaar op poort 443?)")
+        elif isinstance(reason, TimeoutError):
+            log(f"{context}: verbindingstimeout")
+        else:
+            log(f"{context}: netwerk-/URLfout — {reason}")
+    elif isinstance(exc, socket.timeout):
+        log(f"{context}: socket-timeout")
+    else:
+        log(f"{context}: {type(exc).__name__}: {exc}")
 
 
 def set_status(state, detail, **extra):
@@ -70,19 +91,36 @@ def validate_options(opts):
 
 def activate(code, endpoint):
     """Eenmalige activatie: eigen WireGuard-keypair lokaal aanmaken, registreren bij server."""
+    import urllib.request, urllib.error, ssl
+    # DNS-resolutie vooraf checken
+    url = f"https://{endpoint}/api/v1/activate"
+    log(f"activatie: DNS-lookup voor {endpoint}…")
+    try:
+        ip = socket.getaddrinfo(endpoint, 443, type=socket.SOCK_STREAM)[0][4][0]
+        log(f"activatie: {endpoint} → {ip}")
+    except socket.gaierror as exc:
+        raise RuntimeError(f"DNS mislukt voor {endpoint}: {exc}") from exc
+
+    log(f"activatie: verbinding met {url}…")
     private = subprocess.check_output(["wg", "genkey"], text=True).strip()
     public  = subprocess.check_output(["wg", "pubkey"], input=private.encode(), text=True).strip()
     payload = {"code": code, "wg_public": public}
     body    = json.dumps(payload, separators=(",", ":")).encode()
-    url = f"https://{endpoint}/api/v1/activate"
-    import urllib.request
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers={"Content-Type": "application/json",
                                           "User-Agent": f"connect-to-addon/{ADDON_VERSION}"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"activatie HTTP {resp.status}")
-        data = json.load(resp)
+    # Gebruik standaard SSL-verificatie (self-signed certs worden geweigerd)
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"activatie HTTP {resp.status}")
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        body_txt = exc.read(256).decode(errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} van server: {body_txt}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"verbindingsfout: {exc.reason}") from exc
     # Server retourneert: tunnel_ip, server_public, endpoint, port, ha_url, allowed_ips
     required = {"tunnel_ip", "server_public", "endpoint", "port"}
     missing = required - set(data)
@@ -180,30 +218,68 @@ def supervisor_event(state, detail):
 
 def monitor():
     opts = load_json(CONFIG, {})
+    log(f"Connect-To add-on v{ADDON_VERSION} gestart")
+    log(f"configuratiebestand: {CONFIG}, statusbestand: {STATE}")
+
+    # Validatie
     try:
         endpoint, server_key, code, allowed = validate_options(opts)
     except ValueError as exc:
-        set_status("error", str(exc)); supervisor_event("error", str(exc)); return
+        log(f"CONFIGURATIEFOUT: {exc}")
+        set_status("error", str(exc))
+        supervisor_event("error", str(exc))
+        return  # configuratiefout is permanent; wacht op herstart
+
+    log(f"endpoint: {endpoint}, activatiecode: {'aanwezig' if code else 'ONTBREEKT'}")
+
+    # Activatie (eenmalig)
     state = load_json(STATE, {})
     if not state.get("private_key"):
         if not code:
+            log("WACHT: geen activatiecode ingesteld — vul deze in via de add-on configuratie")
             set_status("waiting", "voer een eenmalige activatiecode in")
             supervisor_event("waiting", "activatiecode ontbreekt")
-            return
-        try:
-            state = activate(code, endpoint)
-        except Exception as exc:
-            set_status("error", f"activatie mislukt: {exc}")
-            supervisor_event("error", "activatie mislukt"); return
+            # Wacht tot HA de add-on herstart na config-wijziging
+            while True:
+                time.sleep(30)
+                fresh = load_json(CONFIG, {})
+                fresh_code = str(fresh.get("activation_code", "")).strip().upper()
+                if fresh_code and CODE_RE.fullmatch(fresh_code):
+                    log("activatiecode gedetecteerd — herstart activatieproces")
+                    code = fresh_code
+                    break
+        attempts_act = 0
+        while not state.get("private_key"):
+            attempts_act += 1
+            log(f"activatiepoging {attempts_act}…")
+            try:
+                state = activate(code, endpoint)
+                break
+            except Exception as exc:
+                log(f"activatie mislukt (poging {attempts_act}): {exc}")
+                set_status("error", f"activatie mislukt: {exc}")
+                supervisor_event("error", "activatie mislukt")
+                wait = min(300, 10 * attempts_act)
+                log(f"volgende poging over {wait}s")
+                time.sleep(wait)
+
+    # Server-sleutelcontrole
     if server_key and not hmac.compare_digest(state.get("server_public_key", ""), server_key):
+        log(f"FOUT: server_public_key in configuratie wijkt af van geactiveerde sleutel")
         set_status("error", "server-sleutel wijkt af van configuratie")
-        supervisor_event("error", "server-sleutel wijkt af"); return
+        supervisor_event("error", "server-sleutel wijkt af")
+        return
+
+    log(f"activatie OK; tunneladres: {state.get('address')}, peer: {state.get('endpoint')}")
+
     attempts = 0
     heartbeat_at = 0
     while True:
         attempts += 1
         try:
+            log(f"WireGuard opbrengen (poging {attempts})…")
             wg_up(state, opts)
+            log("WireGuard actief; wacht op eerste handshake…")
             set_status("connected", "tunnel actief", endpoint=state["endpoint"],
                        address=state.get("address"), attempts=attempts)
             supervisor_event("connected", "tunnel actief")
@@ -211,7 +287,7 @@ def monitor():
                 time.sleep(15)
                 age = handshake_age()
                 if age is None or age > 180:
-                    raise RuntimeError(f"geen recente handshake ({age})")
+                    raise RuntimeError(f"geen recente handshake (leeftijd: {age}s)")
                 with LOCK:
                     STATUS["handshake"] = age
                 # Heartbeat elke 60 seconden
@@ -219,6 +295,7 @@ def monitor():
                     heartbeat(state)
                     heartbeat_at = time.time()
         except Exception as exc:
+            log(f"tunnelfout: {exc} — herstelactie over {min(60, 5 + attempts)}s")
             set_status("recovering", f"herstelactie: {exc}", attempts=attempts)
             supervisor_event("recovering", "verbinding herstellen")
             time.sleep(min(60, 5 + attempts))
