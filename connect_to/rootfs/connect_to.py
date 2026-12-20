@@ -23,7 +23,7 @@ CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 KEY_RE  = re.compile(r"^[A-Za-z0-9+/]{42}=$")
 
-ADDON_VERSION = "0.2.0"
+ADDON_VERSION = "0.2.1"
 
 
 def log(msg):
