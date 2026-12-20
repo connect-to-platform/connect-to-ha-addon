@@ -29,7 +29,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.2"
+ADDON_VERSION     = "0.3.3"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
