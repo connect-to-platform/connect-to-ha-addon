@@ -324,7 +324,12 @@ class ProxyServer:
 
 
 def proxy_up(tunnel_ip: str) -> None:
-    """Start de HA-proxy op het tunnel-IP. Stopt een eventueel actieve eerdere proxy."""
+    """Start de HA-proxy op het tunnel-IP. Stopt een eventueel actieve eerdere proxy.
+
+    Met host_network=true luistert HA core al op 0.0.0.0:8123 — de proxy krijgt dan
+    EADDRINUSE. Dat is GEEN fout: Caddy verbindt rechtstreeks met HA core. We loggen
+    een informatieve melding in plaats van een fout.
+    """
     global _PROXY_SERVER
     proxy_down()
     with _PROXY_LOCK:
@@ -333,7 +338,14 @@ def proxy_up(tunnel_ip: str) -> None:
             p.start()
             _PROXY_SERVER = p
         except OSError as exc:
-            log(f"HA-proxy starten mislukt: {exc}")
+            if exc.errno == 98:  # EADDRINUSE
+                log(
+                    f"HA-proxy: poort {HA_INTERNAL_PORT} al in gebruik op {tunnel_ip} "
+                    f"(HA core luistert al op 0.0.0.0:{HA_INTERNAL_PORT} — geen proxy nodig, "
+                    f"Caddy verbindt rechtstreeks)"
+                )
+            else:
+                log(f"HA-proxy starten mislukt: {exc}")
 
 
 def proxy_down() -> None:
