@@ -29,8 +29,11 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.0"
-PLATFORM_ENDPOINT = "gerard.connect-to.nl"   # Toekomstig: api.connect-to.nl
+ADDON_VERSION     = "0.3.1"
+# TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
+# gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
+# geen geschikt algemeen platformendpoint voor productie.
+PLATFORM_ENDPOINT = "gerard.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
 CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 
@@ -117,7 +120,7 @@ def activate(code: str) -> dict:
 
     log("activatie: WireGuard-sleutelpaar lokaal aanmaken…")
     private = subprocess.check_output(["wg", "genkey"], text=True).strip()
-    public  = subprocess.check_output(["wg", "pubkey"], input=private.encode(), text=True).strip()
+    public  = subprocess.check_output(["wg", "pubkey"], input=private, text=True).strip()
 
     log(f"activatie: verbinding met {url}…")
     body = json.dumps({"code": code, "wg_public": public}, separators=(",", ":")).encode()
