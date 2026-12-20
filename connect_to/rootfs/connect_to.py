@@ -30,7 +30,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.4"
+ADDON_VERSION     = "0.3.5"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
@@ -38,10 +38,16 @@ PLATFORM_ENDPOINT = "gerard.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
 CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 
-# HA core is bereikbaar via supervisor Docker-netwerk als 'homeassistant:8123'.
-# De TCP-proxy stuurt tunnel-verkeer door naar HA core zonder host_network nodig te hebben.
-HA_INTERNAL_HOST  = "homeassistant"
+# TCP-proxy: met host_network=true is HA core bereikbaar op 127.0.0.1:8123 (loopback).
+# Zo omzeilen we de HA OS-firewall die externe verbindingen naar wg0-IP:8123 weigert.
+HA_INTERNAL_HOST  = "127.0.0.1"
 HA_INTERNAL_PORT  = 8123
+
+# Watchdog-timing
+# Eerste handshake mag HANDSHAKE_GRACE_S seconden duren (NAT setup, roaming).
+# Daarna is 180s de maximale toegestane leeftijd.
+HANDSHAKE_GRACE_S = 90
+HANDSHAKE_MAX_AGE = 180
 
 # Globaal proxy-server-object — wordt vervangen bij elke wg_up()
 _PROXY_SERVER: "ProxyServer | None" = None
@@ -213,37 +219,48 @@ def heartbeat(state: dict) -> None:
 class ProxyServer:
     """Lichtgewicht TCP-proxy: luistert op tunnel-IP:ha_port, stuurt door naar HA core.
 
-    Maakt geen gebruik van host_network — werkt in de add-on-container-namespace.
-    HA core is bereikbaar als 'homeassistant:8123' via het supervisor Docker-netwerk.
+    Met host_network=true is HA core bereikbaar op 127.0.0.1:8123 (loopback).
+    Externe verbindingen naar wg0-IP:8123 gaan via de proxy; de HA OS-firewall
+    hoeft port 8123 niet te openen voor externe IPs.
     """
 
     def __init__(self, bind_ip: str, ha_host: str, ha_port: int) -> None:
         self.bind_ip  = bind_ip
         self.ha_host  = ha_host
         self.ha_port  = ha_port
+        self._stop    = threading.Event()
         self._srv: socket.socket | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        self._stop.clear()
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.settimeout(1.0)
         srv.bind((self.bind_ip, self.ha_port))
         srv.listen(32)
         self._srv = srv
-        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True,
+                                        name="ha-proxy-accept")
         self._thread.start()
         log(f"HA-proxy actief op {self.bind_ip}:{self.ha_port} → {self.ha_host}:{self.ha_port}")
 
     def stop(self) -> None:
-        try:
-            if self._srv:
-                self._srv.close()
-        except OSError:
-            pass
+        """Stop de proxy; wacht tot de accept-loop volledig klaar is (max 3s)."""
+        self._stop.set()
+        srv, self._srv = self._srv, None
+        if srv:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
 
     def _accept_loop(self) -> None:
-        while self._srv:
+        while not self._stop.is_set():
+            if self._srv is None:
+                break
             try:
                 client, addr = self._srv.accept()
             except (OSError, socket.timeout):
@@ -487,18 +504,39 @@ def monitor() -> None:
                 attempts=attempts,
             )
             supervisor_event("connected", "tunnel actief")
+
+            # Watchdog: 90s grace-periode voor eerste handshake (NAT-setup, roaming).
+            # Daarna maximaal HANDSHAKE_MAX_AGE seconden zonder handshake.
+            # Geen wg0-herstart tijdens grace-periode — dat verlengt de setup juist.
+            wg_up_at = time.time()
+            first_hs  = False  # Eerste handshake nog niet gezien
+
             while True:
                 time.sleep(15)
                 age = handshake_age()
-                if age is None or age > 180:
-                    raise RuntimeError(f"geen recente handshake (leeftijd: {age}s)")
-                with LOCK:
-                    STATUS["handshake"] = age
+                elapsed = time.time() - wg_up_at
+
+                if age is not None:
+                    # Handshake gezien — grace-periode voorbij
+                    if not first_hs:
+                        log(f"Eerste WireGuard-handshake na {elapsed:.0f}s ✓")
+                        first_hs = True
+                    if age > HANDSHAKE_MAX_AGE:
+                        raise RuntimeError(f"handshake te oud ({age}s — tunnel verloren)")
+                    with LOCK:
+                        STATUS["handshake"] = age
+                elif elapsed < HANDSHAKE_GRACE_S:
+                    # Nog binnen grace-periode — wg0 laten staan, niet herstarten
+                    log(f"WG: wacht op eerste handshake ({elapsed:.0f}/{HANDSHAKE_GRACE_S}s)…")
+                else:
+                    raise RuntimeError(f"geen handshake na {elapsed:.0f}s (grace-periode overschreden)")
+
                 if time.time() - heartbeat_at >= 60:
                     heartbeat(state)
                     heartbeat_at = time.time()
+
         except Exception as exc:
-            backoff = min(60, 5 + attempts)
+            backoff = min(60, 10 + attempts * 5)
             log(f"tunnelfout: {exc} — herstelactie over {backoff}s")
             set_status("recovering", f"herstelactie: {exc}", attempts=attempts)
             supervisor_event("recovering", "verbinding herstellen")
