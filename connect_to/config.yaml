@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.2.2"
+version: "0.3.0"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
@@ -20,18 +20,8 @@ ingress: false
 
 options:
   activation_code: ""
-  endpoint: ""
-  server_public_key: ""
-  allowed_ips:
-    - "10.77.0.0/16"
-  keepalive: 25
 
 schema:
   activation_code: str
-  endpoint: str
-  server_public_key: str
-  allowed_ips:
-    - str
-  keepalive: int(5,120)
 
 homeassistant: "2022.1.0"
