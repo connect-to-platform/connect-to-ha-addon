@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import subprocess
@@ -29,13 +30,22 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.3"
+ADDON_VERSION     = "0.3.4"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
 PLATFORM_ENDPOINT = "gerard.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
 CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
+
+# HA core is bereikbaar via supervisor Docker-netwerk als 'homeassistant:8123'.
+# De TCP-proxy stuurt tunnel-verkeer door naar HA core zonder host_network nodig te hebben.
+HA_INTERNAL_HOST  = "homeassistant"
+HA_INTERNAL_PORT  = 8123
+
+# Globaal proxy-server-object — wordt vervangen bij elke wg_up()
+_PROXY_SERVER: "ProxyServer | None" = None
+_PROXY_LOCK   = threading.Lock()
 
 
 # ── logging ──────────────────────────────────────────────────────────────────
@@ -198,6 +208,126 @@ def heartbeat(state: dict) -> None:
         log(f"heartbeat mislukt: {exc}")
 
 
+# ── TCP-proxy: tunnel → HA core ──────────────────────────────────────────────
+
+class ProxyServer:
+    """Lichtgewicht TCP-proxy: luistert op tunnel-IP:ha_port, stuurt door naar HA core.
+
+    Maakt geen gebruik van host_network — werkt in de add-on-container-namespace.
+    HA core is bereikbaar als 'homeassistant:8123' via het supervisor Docker-netwerk.
+    """
+
+    def __init__(self, bind_ip: str, ha_host: str, ha_port: int) -> None:
+        self.bind_ip  = bind_ip
+        self.ha_host  = ha_host
+        self.ha_port  = ha_port
+        self._srv: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.settimeout(1.0)
+        srv.bind((self.bind_ip, self.ha_port))
+        srv.listen(32)
+        self._srv = srv
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+        log(f"HA-proxy actief op {self.bind_ip}:{self.ha_port} → {self.ha_host}:{self.ha_port}")
+
+    def stop(self) -> None:
+        try:
+            if self._srv:
+                self._srv.close()
+        except OSError:
+            pass
+
+    def _accept_loop(self) -> None:
+        while self._srv:
+            try:
+                client, addr = self._srv.accept()
+            except (OSError, socket.timeout):
+                continue
+            threading.Thread(
+                target=self._handle,
+                args=(client, addr),
+                daemon=True,
+            ).start()
+
+    def _handle(self, client: socket.socket, addr: tuple) -> None:
+        try:
+            upstream = socket.create_connection((self.ha_host, self.ha_port), timeout=5)
+        except OSError as exc:
+            log(f"HA-proxy: verbinding met {self.ha_host}:{self.ha_port} mislukt: {exc}")
+            client.close()
+            return
+        self._bridge(client, upstream)
+
+    @staticmethod
+    def _bridge(a: socket.socket, b: socket.socket) -> None:
+        """Bidirectioneel doorstuuren tot één kant sluit."""
+        socks = [a, b]
+        peer  = {id(a): b, id(b): a}
+        try:
+            while socks:
+                readable, _, exceptional = select.select(socks, [], socks, 60)
+                for s in exceptional:
+                    socks = [x for x in socks if x is not s]
+                    s.close()
+                for s in readable:
+                    try:
+                        data = s.recv(4096)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        # Socket gesloten door peer — sluit beide kanten
+                        for x in socks:
+                            try:
+                                x.close()
+                            except OSError:
+                                pass
+                        return
+                    try:
+                        peer[id(s)].sendall(data)
+                    except OSError:
+                        for x in socks:
+                            try:
+                                x.close()
+                            except OSError:
+                                pass
+                        return
+        except Exception:
+            pass
+        finally:
+            for s in [a, b]:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+def proxy_up(tunnel_ip: str) -> None:
+    """Start de HA-proxy op het tunnel-IP. Stopt een eventueel actieve eerdere proxy."""
+    global _PROXY_SERVER
+    proxy_down()
+    with _PROXY_LOCK:
+        p = ProxyServer(tunnel_ip, HA_INTERNAL_HOST, HA_INTERNAL_PORT)
+        try:
+            p.start()
+            _PROXY_SERVER = p
+        except OSError as exc:
+            log(f"HA-proxy starten mislukt: {exc}")
+
+
+def proxy_down() -> None:
+    """Stop de actieve HA-proxy (idempotent)."""
+    global _PROXY_SERVER
+    with _PROXY_LOCK:
+        if _PROXY_SERVER:
+            _PROXY_SERVER.stop()
+            _PROXY_SERVER = None
+
+
 # ── WireGuard ─────────────────────────────────────────────────────────────────
 
 def _run(cmd: list, *, check=True, silent=False) -> subprocess.CompletedProcess:
@@ -209,7 +339,8 @@ def _run(cmd: list, *, check=True, silent=False) -> subprocess.CompletedProcess:
 
 
 def wg_down() -> None:
-    """Verwijder wg0-interface (idempotent — fout als niet bestaat wordt genegeerd)."""
+    """Verwijder wg0-interface en stop HA-proxy (idempotent)."""
+    proxy_down()
     _run(["ip", "link", "del", "wg0"], check=False, silent=True)
 
 
@@ -265,6 +396,10 @@ def wg_up(state: dict) -> None:
         _run(["ip", "route", "replace", cidr, "dev", "wg0"])
 
     log(f"WireGuard interface actief — adres {if_addr}, peer {state['endpoint']}:{port}")
+
+    # Start TCP-proxy: tunnel-IP:8123 → homeassistant:8123
+    # Maakt host_network overbodig; werkt ongeacht HA OS-firewall op de host.
+    proxy_up(ip_only)
 
 
 def handshake_age() -> int | None:
