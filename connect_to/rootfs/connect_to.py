@@ -29,7 +29,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.1"
+ADDON_VERSION     = "0.3.2"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
@@ -200,40 +200,71 @@ def heartbeat(state: dict) -> None:
 
 # ── WireGuard ─────────────────────────────────────────────────────────────────
 
-def wg_up(state: dict) -> None:
-    """Configureer en activeer WireGuard-interface op basis van opgeslagen state."""
-    address   = state["address"]
-    allowed   = state.get("allowed_ips", ["10.77.0.1/32"])
-    port      = state.get("port", 51820)
-    keepalive = state.get("keepalive", KEEPALIVE_DEFAULT)
+def _run(cmd: list, *, check=True, silent=False) -> subprocess.CompletedProcess:
+    """Hulpfunctie: run commando; bij silent worden stdout/stderr weggegooid."""
+    kwargs: dict = dict(check=check)
+    if silent:
+        kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.run(cmd, **kwargs)
 
+
+def wg_down() -> None:
+    """Verwijder wg0-interface (idempotent — fout als niet bestaat wordt genegeerd)."""
+    _run(["ip", "link", "del", "wg0"], check=False, silent=True)
+
+
+def wg_up(state: dict) -> None:
+    """Configureer en activeer WireGuard-interface op basis van opgeslagen state.
+
+    Gebruikt uitsluitend geldige wg-kernel-opties (geen wg-quick extensies):
+    - [Interface]: PrivateKey (geen Address=, Table=, DNS=, PostUp=)
+    - [Peer]:      PublicKey, Endpoint, AllowedIPs, PersistentKeepalive
+    IP-adres en routes worden afzonderlijk via 'ip' ingesteld.
+    """
+    # Normaliseer adres: sla op als IP/32, configureer ook als IP/32 op interface
+    raw_addr  = state["address"]                        # bijv. "10.77.1.6" of "10.77.1.6/32"
+    ip_only   = raw_addr.split("/")[0]                  # "10.77.1.6"
+    if_addr   = f"{ip_only}/32"                         # altijd /32 op de interface
+    allowed   = state.get("allowed_ips", ["10.77.0.1/32"])
+    port      = int(state.get("port", 51820))
+    keepalive = int(state.get("keepalive", KEEPALIVE_DEFAULT))
+    mtu       = 1420
+
+    # Schrijf uitsluitend geldige wg-setconf-config (géén wg-quick extensies)
     conf = (
         f"[Interface]\n"
-        f"PrivateKey = {state['private_key']}\n"
-        f"Address = {address}\n"
-        f"Table = off\n\n"
+        f"PrivateKey = {state['private_key']}\n\n"
         f"[Peer]\n"
         f"PublicKey = {state['server_public_key']}\n"
         f"Endpoint = {state['endpoint']}:{port}\n"
         f"AllowedIPs = {', '.join(allowed)}\n"
         f"PersistentKeepalive = {keepalive}\n"
     )
-    with open("/data/wg0.conf", "w", encoding="utf-8") as f:
+    conf_path = "/data/wg0.conf"
+    with open(conf_path, "w", encoding="utf-8") as f:
         f.write(conf)
-    os.chmod("/data/wg0.conf", 0o600)
+    os.chmod(conf_path, 0o600)
 
-    subprocess.run(["ip", "link", "del", "wg0"], check=False,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["wg", "setconf", "wg0", "/data/wg0.conf"], check=True)
-    subprocess.run(["ip", "link", "set", "wg0", "up"], check=True)
-    subprocess.run(["ip", "route", "flush", "table", "51820"], check=False,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # 1. Interface afbreken (idempotent)
+    wg_down()
+
+    # 2. Nieuwe wg-interface aanmaken
+    _run(["ip", "link", "add", "wg0", "type", "wireguard"])
+
+    # 3. Config toepassen (géén Address= in bestand → geen parse-fout)
+    _run(["wg", "setconf", "wg0", conf_path])
+
+    # 4. IP-adres instellen op interface (replace = idempotent)
+    _run(["ip", "address", "replace", if_addr, "dev", "wg0"])
+
+    # 5. MTU instellen en interface omhoog brengen
+    _run(["ip", "link", "set", "wg0", "mtu", str(mtu), "up"])
+
+    # 6. Routes toevoegen voor AllowedIPs (replace = idempotent)
     for cidr in allowed:
-        subprocess.run(["ip", "route", "add", cidr, "dev", "wg0", "table", "51820"],
-                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["ip", "rule", "add", "fwmark", "0x51820", "table", "51820"],
-                   check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    log("WireGuard interface actief")
+        _run(["ip", "route", "replace", cidr, "dev", "wg0"])
+
+    log(f"WireGuard interface actief — adres {if_addr}, peer {state['endpoint']}:{port}")
 
 
 def handshake_age() -> int | None:
