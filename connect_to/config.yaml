@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.2.0"
+version: "0.2.2"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
