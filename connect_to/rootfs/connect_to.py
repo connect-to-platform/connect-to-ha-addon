@@ -30,7 +30,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.5"
+ADDON_VERSION     = "0.3.6"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
@@ -185,7 +185,47 @@ def activate(code: str) -> dict:
     return state
 
 
-# ── heartbeat ─────────────────────────────────────────────────────────────────
+def register_new_token(state: dict) -> str | None:
+    """Genereer en registreer een nieuw heartbeat-token via WireGuard-tunnel.
+
+    De add-on genereert lokaal een willekeurig token, berekent de sha256,
+    stuurt ALLEEN de hash naar hcdash (plain token blijft op HA), en slaat
+    het plain token op in state.json bij succes.
+    Vereist: WireGuard-tunnel actief (10.77.0.1 bereikbaar).
+    Retourneert het plain token bij succes, anders None.
+    """
+    import secrets as _sec
+    tunnel_ip = state.get("address", "").split("/")[0]
+    if not tunnel_ip:
+        log("register-token: geen tunnel_ip bekend in state.json")
+        return None
+
+    new_token = _sec.token_hex(32)          # plain token — alleen lokaal
+    new_hash  = hashlib.sha256(new_token.encode()).hexdigest()
+
+    # Roep hcdash rechtstreeks aan via WireGuard server-IP (bypass Caddy)
+    url  = "http://10.77.0.1:8088/api/v1/register-token"
+    body = json.dumps({"new_token_hash": new_hash}, separators=(",", ":")).encode()
+    req  = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "User-Agent": f"connect-to-addon/{ADDON_VERSION}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status == 200:
+                log("token-herstel: registratie geslaagd — state.json bijgewerkt")
+                return new_token
+            else:
+                log(f"token-herstel: server retourneerde {resp.status}")
+    except urllib.error.HTTPError as exc:
+        log(f"token-herstel mislukt: HTTP {exc.code} — {exc.reason}")
+    except Exception as exc:
+        log(f"token-herstel mislukt: {exc}")
+    return None
+
+
+
 
 def heartbeat(state: dict) -> None:
     """Stuur keepalive naar server; bearer = heartbeat_token of sha256(tunnel_ip)."""
@@ -500,6 +540,11 @@ def monitor() -> None:
         if state.get("ha_url"):
             log(f"persoonlijke URL: {state['ha_url']}")
 
+    # Token-migratie: add-on-versies vóór v0.3.6 sloegen heartbeat_token niet op in state.json.
+    # Als het token ontbreekt of leeg is, registreer dan een nieuw token via de WireGuard-tunnel.
+    # Dit mag pas NADAT WireGuard actief is — die check zit in de WireGuard-loop hieronder.
+    _needs_token_registration = not state.get("heartbeat_token")
+
     # WireGuard-loop met automatisch herstel
     attempts = 0
     heartbeat_at = 0.0
@@ -533,6 +578,20 @@ def monitor() -> None:
                     if not first_hs:
                         log(f"Eerste WireGuard-handshake na {elapsed:.0f}s ✓")
                         first_hs = True
+
+                        # Token-migratie: direct na eerste handshake uitvoeren
+                        # (tunnel is actief, 10.77.0.1 bereikbaar)
+                        if _needs_token_registration:
+                            log("Geen heartbeat-token in state.json — automatische token-registratie starten")
+                            new_tok = register_new_token(state)
+                            if new_tok:
+                                state["heartbeat_token"] = new_tok
+                                save_json(STATE, state)
+                                _needs_token_registration = False
+                                log("Token-migratie geslaagd — heartbeat wordt hersteld")
+                            else:
+                                log("Token-registratie mislukt — heartbeats zullen 401 retourneren")
+
                     if age > HANDSHAKE_MAX_AGE:
                         raise RuntimeError(f"handshake te oud ({age}s — tunnel verloren)")
                     with LOCK:
