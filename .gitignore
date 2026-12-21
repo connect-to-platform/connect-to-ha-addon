@@ -1,0 +1,6 @@
+*.bak
+*.bak.*
+*.pre-*
+__pycache__/
+*.pyc
+state.json
