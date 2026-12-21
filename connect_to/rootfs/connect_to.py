@@ -30,7 +30,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.7"
+ADDON_VERSION     = "0.3.8"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
@@ -188,38 +188,29 @@ def activate(code: str) -> dict:
 def register_new_token(state: dict) -> str | None:
     """Genereer en registreer een nieuw heartbeat-token via WireGuard-tunnel.
 
-    VEILIGHEID — twee lagen:
-    1. IP: request komt van WireGuard-tunnelIP (10.77.0.1:8088 direct) →
-       alleen de houder van de bijbehorende WireGuard-privésleutel kan dit IP gebruiken.
-    2. Pubkey-bewijs: sha256(wg_public_key || ":" || new_token_hash) bewijst
-       dat de aanvrager de WireGuard-privésleutel kent zonder die te onthullen.
-       De server verifieert dit tegen de opgeslagen wg_public voor dit IP.
+    VEILIGHEIDSMODEL:
+    De request bereikt hcdash via de WireGuard-tunnel (10.77.0.1:8088).
+    De WireGuard-kernel heeft cryptografisch geverifieerd (Noise_IKpsk2) dat
+    het pakket afkomstig is van de peer met AllowedIPs voor dit tunnel-IP.
+    IP-isolatie is daarmee equivalent aan private-key-authenticatie — er is
+    geen aanvullend 'bewijs' nodig (een hash van de publieke sleutel zou
+    overigens géén bewijs van private-key-bezit zijn).
 
     Retourneert het plain token bij succes, anders None.
     """
     import secrets as _sec
-    import subprocess as _sub
 
     tunnel_ip = state.get("address", "").split("/")[0]
     if not tunnel_ip:
         log("register-token: geen tunnel_ip bekend in state.json")
         return None
 
-    wg_public = state.get("public_key", "").strip()
-    if not wg_public:
-        log("register-token: geen public_key in state.json — kan bewijs niet genereren")
-        return None
-
     new_token = _sec.token_hex(32)          # plain token — alleen lokaal
     new_hash  = hashlib.sha256(new_token.encode()).hexdigest()
 
-    # Pubkey-bewijs: sha256(wg_public || ":" || new_token_hash)
-    # Bewijst dat de aanvrager de bijbehorende WireGuard-privésleutel kent.
-    proof = hashlib.sha256(f"{wg_public}:{new_hash}".encode()).hexdigest()
-
+    # Roep hcdash rechtstreeks aan via WireGuard server-IP (bypass Caddy)
     url  = "http://10.77.0.1:8088/api/v1/register-token"
-    body = json.dumps({"new_token_hash": new_hash, "pubkey_proof": proof},
-                      separators=(",", ":")).encode()
+    body = json.dumps({"new_token_hash": new_hash}, separators=(",", ":")).encode()
     req  = urllib.request.Request(
         url, data=body, method="POST",
         headers={"Content-Type": "application/json",
