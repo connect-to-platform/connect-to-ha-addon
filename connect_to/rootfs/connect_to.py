@@ -9,6 +9,7 @@ Na herstart of update is geen nieuwe activatiecode nodig.
 import hashlib
 import json
 import os
+import random
 import re
 import select
 import socket
@@ -27,10 +28,14 @@ STATUS = {
     "state": "starting", "detail": "initialisatie", "since": int(time.time()),
     "endpoint": None, "address": None, "ha_url": None,
     "handshake": None, "attempts": 0,
+    # "last_tick": ververst door de monitor-lus bij elke controle, onafhankelijk
+    # van "state" — zo kan /healthz zien of de lus zelf nog vooruitkomt, ook als
+    # "state" om wat voor reden dan ook niet meer bijgewerkt zou worden.
+    "last_tick": int(time.time()),
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.3.8"
+ADDON_VERSION     = "0.4.0"
 # TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
 # gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
 # geen geschikt algemeen platformendpoint voor productie.
@@ -48,6 +53,34 @@ HA_INTERNAL_PORT  = 8123
 # Daarna is 180s de maximale toegestane leeftijd.
 HANDSHAKE_GRACE_S = 90
 HANDSHAKE_MAX_AGE = 180
+
+# Timeout voor elk wg/ip-subprocesaanroep. Zonder dit kan de hele monitor-lus
+# voor altijd vastlopen op een enkel kernel-/netlinkprobleem, terwijl de
+# container en het healthcheck-eindpunt een oude status blijven tonen alsof
+# er niets aan de hand is.
+SUBPROCESS_TIMEOUT_S = 5
+
+# Begrensde backoff met jitter: voorkomt oneindige snelle retries en
+# voorkomt dat veel klanten na bijvoorbeeld een serverherstart allemaal
+# exact gelijktijdig opnieuw proberen.
+BACKOFF_BASE_S   = 10
+BACKOFF_MAX_S    = 90
+BACKOFF_JITTER   = 0.2  # tot 20% extra, willekeurig
+
+# Hoeveel opeenvolgende volledige cycli zónder ooit een handshake te zien
+# voordat we concluderen dat dit waarschijnlijk geen tijdelijk probleem is,
+# maar een hardnekkige blokkade (bijv. UDP uitgaand geblokkeerd door een
+# firewall/router) waarbij blind herhalen alleen niet zal helpen.
+MANUAL_ACTION_CYCLES = 5
+
+# Als de monitor-lus langer dan dit niet heeft "getikt", beschouwen we het
+# proces als vastgelopen, ongeacht de laatst bekende "state".
+LOOP_STALE_THRESHOLD_S = 120
+
+# Timeout voor de lichte TCP-bereikbaarheidscontrole naar het platform
+# (poort 443) — gebruikt om onderscheid te maken tussen "geen internet",
+# "platform onbereikbaar" en "specifiek de WireGuard-UDP-poort werkt niet".
+PLATFORM_TCP_CHECK_TIMEOUT_S = 5
 
 # Globaal proxy-server-object — wordt vervangen bij elke wg_up()
 _PROXY_SERVER: "ProxyServer | None" = None
@@ -79,7 +112,8 @@ def log_net_error(context: str, exc: Exception) -> None:
 
 def set_status(state: str, detail: str, **extra) -> None:
     with LOCK:
-        STATUS.update(state=state, detail=detail, since=int(time.time()), **extra)
+        now = int(time.time())
+        STATUS.update(state=state, detail=detail, since=now, last_tick=now, **extra)
 
 
 def load_json(path: str, default):
@@ -232,7 +266,7 @@ def register_new_token(state: dict) -> str | None:
 
 
 
-def heartbeat(state: dict) -> None:
+def heartbeat(state: dict) -> bool:
     """Stuur keepalive naar server; bearer = heartbeat_token uit state.json.
 
     Als er geen heartbeat_token is, skip heartbeat (tokenmigratieroutine
@@ -242,7 +276,7 @@ def heartbeat(state: dict) -> None:
     token = state.get("heartbeat_token", "")
     if not token:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
-        return
+        return False
     endpoint = state.get("endpoint", PLATFORM_ENDPOINT)
     url = f"https://{endpoint}/api/v1/heartbeat"
     body = json.dumps(
@@ -262,8 +296,16 @@ def heartbeat(state: dict) -> None:
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
         log("heartbeat OK")
+        return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            log("heartbeat mislukt: 401 (token ongeldig/verlopen)")
+            return "unauthorized"
+        log(f"heartbeat mislukt: HTTP {exc.code}")
+        return False
     except Exception as exc:
         log(f"heartbeat mislukt: {exc}")
+        return False
 
 
 # ── TCP-proxy: tunnel → HA core ──────────────────────────────────────────────
@@ -411,9 +453,14 @@ def proxy_down() -> None:
 
 # ── WireGuard ─────────────────────────────────────────────────────────────────
 
-def _run(cmd: list, *, check=True, silent=False) -> subprocess.CompletedProcess:
-    """Hulpfunctie: run commando; bij silent worden stdout/stderr weggegooid."""
-    kwargs: dict = dict(check=check)
+def _run(cmd: list, *, check=True, silent=False, timeout=SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
+    """Hulpfunctie: run commando met begrensde timeout.
+
+    Zonder timeout kan één vastgelopen 'ip'/'wg'-aanroep (zeldzaam, maar
+    mogelijk bij netlink-problemen) de hele monitor-thread voor altijd
+    blokkeren — de container blijft dan draaien, maar herstelt nooit meer.
+    """
+    kwargs: dict = dict(check=check, timeout=timeout)
     if silent:
         kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return subprocess.run(cmd, **kwargs)
@@ -422,7 +469,10 @@ def _run(cmd: list, *, check=True, silent=False) -> subprocess.CompletedProcess:
 def wg_down() -> None:
     """Verwijder wg0-interface en stop HA-proxy (idempotent)."""
     proxy_down()
-    _run(["ip", "link", "del", "wg0"], check=False, silent=True)
+    try:
+        _run(["ip", "link", "del", "wg0"], check=False, silent=True)
+    except subprocess.TimeoutExpired:
+        log("wg_down: 'ip link del wg0' reageerde niet binnen de timeout")
 
 
 def wg_up(state: dict) -> None:
@@ -485,14 +535,85 @@ def wg_up(state: dict) -> None:
 
 def handshake_age() -> int | None:
     try:
-        out = subprocess.check_output(["wg", "show", "wg0", "latest-handshakes"], text=True)
+        out = subprocess.check_output(
+            ["wg", "show", "wg0", "latest-handshakes"],
+            text=True, timeout=SUBPROCESS_TIMEOUT_S,
+        )
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 2 and int(parts[1]) > 0:
                 return int(time.time()) - int(parts[1])
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         pass
     return None
+
+
+# ── diagnose: onderscheid tussen oorzaken van verbindingsverlies ─────────────
+
+def check_dns(host: str) -> bool:
+    """True als host oplosbaar is. Geen netwerktoegang nodig om dit te weten."""
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        return True
+    except socket.gaierror:
+        return False
+
+
+def check_platform_tcp(host: str, timeout: float = PLATFORM_TCP_CHECK_TIMEOUT_S) -> bool:
+    """True als een kale TCP-verbinding naar host:443 lukt.
+
+    Dit zegt niets over WireGuard zelf (ander protocol, andere poort) —
+    het isoleert alleen of er in elk geval basis-internet/TLS-bereikbaarheid
+    naar het platform is. Als dit werkt maar de WireGuard-handshake
+    structureel niet, wijst dat specifiek richting een probleem met de
+    UDP-poort (firewall/NAT) in plaats van "geen internet" of "server down".
+    """
+    try:
+        with socket.create_connection((host, 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def diagnose(state: dict, *, ever_handshake_this_cycle: bool,
+             consecutive_full_failures: int) -> tuple[str, str]:
+    """Bepaal een begrijpelijke status + diagnose na een mislukte cyclus.
+
+    Onderscheidt (zie Fase 3 statusmodel):
+    - internetverbinding_ontbreekt: DNS lukt niet.
+    - server_onbereikbaar: DNS lukt, TCP:443 naar het platform niet.
+    - handmatige_actie_vereist: platform wél bereikbaar via TCP:443, maar
+      meerdere volledige cycli op rij geen enkele WireGuard-handshake —
+      dat wijst op iets dat blind herhalen niet kan oplossen (bijv. UDP
+      uitgaand geblokkeerd), dus tijd om dit duidelijk te melden in plaats
+      van stilzwijgend te blijven "herstellen".
+    - automatisch_herstellen: normale, verwachte tussentoestand.
+    """
+    host = state.get("endpoint") or PLATFORM_ENDPOINT
+
+    if not check_dns(host):
+        return (
+            "internetverbinding_ontbreekt",
+            f"DNS-lookup voor {host} mislukt — controleer de internetverbinding van Home Assistant.",
+        )
+
+    if not check_platform_tcp(host):
+        return (
+            "server_onbereikbaar",
+            f"{host} is niet bereikbaar via HTTPS — mogelijk een storing bij Connect-To. "
+            f"Automatisch herstel blijft actief proberen.",
+        )
+
+    if not ever_handshake_this_cycle and consecutive_full_failures >= MANUAL_ACTION_CYCLES:
+        return (
+            "handmatige_actie_vereist",
+            f"Internet en {host} zijn bereikbaar, maar er komt geen WireGuard-verbinding tot "
+            f"stand na {consecutive_full_failures} pogingen. Dit wijst vaak op een firewall of "
+            f"router die uitgaand UDP-verkeer blokkeert. Controleer de routerinstellingen of "
+            f"neem contact op met support — automatisch herstel blijft ondertussen actief proberen.",
+        )
+
+    return ("automatisch_herstellen", "verbinding herstellen")
 
 
 # ── hoofdlus ─────────────────────────────────────────────────────────────────
@@ -560,28 +681,38 @@ def monitor() -> None:
     # WireGuard-loop met automatisch herstel
     attempts = 0
     heartbeat_at = 0.0
+    # Opeenvolgende volledige cycli zónder ooit een handshake — reset zodra
+    # een handshake wél lukt. Onderscheidt "nooit verbonden gekregen" van
+    # "was verbonden, nu tijdelijk kwijt" (zie diagnose()).
+    consecutive_full_failures = 0
+    consecutive_unauthorized  = 0
+
     while True:
         attempts += 1
+        first_hs = False  # Eerste handshake nog niet gezien deze cyclus
         try:
             log(f"WireGuard opbrengen (poging {attempts})…")
             wg_up(state)
+            # Nog geen handshake bevestigd — expliciet onderscheiden van "online",
+            # zodat status niet "tunnel actief" claimt vóórdat dat ook zo is.
             set_status(
-                "connected", "tunnel actief",
+                "verbinding_instellen", "wireguard-interface actief, wacht op handshake",
                 endpoint=state.get("endpoint"),
                 address=state.get("address"),
                 ha_url=state.get("ha_url"),
                 attempts=attempts,
             )
-            supervisor_event("connected", "tunnel actief")
+            supervisor_event("verbinding_instellen", "handshake afwachten")
 
             # Watchdog: 90s grace-periode voor eerste handshake (NAT-setup, roaming).
             # Daarna maximaal HANDSHAKE_MAX_AGE seconden zonder handshake.
             # Geen wg0-herstart tijdens grace-periode — dat verlengt de setup juist.
             wg_up_at = time.time()
-            first_hs  = False  # Eerste handshake nog niet gezien
 
             while True:
                 time.sleep(15)
+                with LOCK:
+                    STATUS["last_tick"] = int(time.time())
                 age = handshake_age()
                 elapsed = time.time() - wg_up_at
 
@@ -590,6 +721,15 @@ def monitor() -> None:
                     if not first_hs:
                         log(f"Eerste WireGuard-handshake na {elapsed:.0f}s ✓")
                         first_hs = True
+                        consecutive_full_failures = 0
+                        set_status(
+                            "online", "tunnel actief",
+                            endpoint=state.get("endpoint"),
+                            address=state.get("address"),
+                            ha_url=state.get("ha_url"),
+                            attempts=attempts,
+                        )
+                        supervisor_event("online", "tunnel actief")
 
                         # Token-migratie: direct na eerste handshake uitvoeren
                         # (tunnel is actief, 10.77.0.1 bereikbaar)
@@ -615,25 +755,85 @@ def monitor() -> None:
                     raise RuntimeError(f"geen handshake na {elapsed:.0f}s (grace-periode overschreden)")
 
                 if time.time() - heartbeat_at >= 60:
-                    heartbeat(state)
+                    result = heartbeat(state)
                     heartbeat_at = time.time()
+                    if result == "unauthorized":
+                        consecutive_unauthorized += 1
+                        if consecutive_unauthorized >= 3:
+                            set_status(
+                                "authenticatieprobleem",
+                                "heartbeat-token wordt geweigerd door de server — "
+                                "tunnel blijft actief, maar status wordt mogelijk niet bijgewerkt",
+                                attempts=attempts,
+                            )
+                    elif result is True:
+                        consecutive_unauthorized = 0
+                        if STATUS["state"] != "online":
+                            set_status(
+                                "online", "tunnel actief",
+                                endpoint=state.get("endpoint"), address=state.get("address"),
+                                ha_url=state.get("ha_url"), attempts=attempts,
+                            )
 
         except Exception as exc:
-            backoff = min(60, 10 + attempts * 5)
-            log(f"tunnelfout: {exc} — herstelactie over {backoff}s")
-            set_status("recovering", f"herstelactie: {exc}", attempts=attempts)
-            supervisor_event("recovering", "verbinding herstellen")
+            if not first_hs:
+                consecutive_full_failures += 1
+            else:
+                consecutive_full_failures = 0
+
+            new_state, detail = diagnose(
+                state,
+                ever_handshake_this_cycle=first_hs,
+                consecutive_full_failures=consecutive_full_failures,
+            )
+            # Bij een verbinding die eerder al werkte en nu kortstondig wegvalt,
+            # is "tijdelijk offline" eerlijker dan meteen "automatisch herstellen"
+            # te claimen vóórdat er ook maar één hersteller poging is gedaan.
+            if new_state == "automatisch_herstellen" and first_hs:
+                new_state = "tijdelijk_offline"
+
+            backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * (1.6 ** min(attempts, 8)))
+            backoff += random.uniform(0, backoff * BACKOFF_JITTER)
+            log(f"tunnelfout: {exc} — {detail} — herstelactie over {backoff:.0f}s")
+            set_status(new_state, detail, attempts=attempts)
+            supervisor_event(new_state, detail)
+            with LOCK:
+                STATUS["last_tick"] = int(time.time())
             time.sleep(backoff)
             attempts = min(attempts, 12)
 
 
 # ── HTTP health-endpoint ──────────────────────────────────────────────────────
 
+#: Altijd gezond, ongeacht hoelang de add-on er al in zit — normale
+#: rusttoestanden, of een toestand waarin de tunnel zelf nog werkt.
+_HEALTHY_STATES = {"starting", "waiting", "verbinding_instellen", "online", "authenticatieprobleem"}
+#: Verwachte tussentoestanden tijdens zelfherstel — pas na lange tijd in
+#: dezelfde toestand concluderen we "unhealthy", zodat Docker/Supervisor
+#: niet ingrijpt terwijl onze eigen herstellus nog netjes bezig is.
+_RECOVERING_GRACE_S = 600
+
+
+def is_healthy(status: dict, now: float) -> bool:
+    if now - status.get("last_tick", 0) > LOOP_STALE_THRESHOLD_S:
+        # De monitor-lus zelf is te lang niet bijgewerkt — mogelijk
+        # vastgelopen, ook al toont "state" nog een oude, gezonde waarde.
+        return False
+    if status["state"] in _HEALTHY_STATES:
+        return True
+    if status["state"] == "error":
+        return False
+    # tijdelijk_offline / automatisch_herstellen / internetverbinding_ontbreekt /
+    # server_onbereikbaar / handmatige_actie_vereist: geef het zelfherstel
+    # eerst de kans, pas daarna "unhealthy" melden.
+    return (now - status.get("since", 0)) < _RECOVERING_GRACE_S
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/healthz":
             with LOCK:
-                ok   = STATUS["state"] in {"connected", "waiting"}
+                ok   = is_healthy(STATUS, time.time())
                 body = json.dumps(STATUS, default=str).encode()
             self.send_response(200 if ok else 503)
             self.send_header("Content-Type", "application/json")
