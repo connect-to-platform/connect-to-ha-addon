@@ -9,6 +9,7 @@ Na herstart of update is geen nieuwe activatiecode nodig.
 import hashlib
 import json
 import os
+import random
 import re
 import select
 import socket
@@ -66,6 +67,21 @@ SUBPROCESS_TIMEOUT_S = 5
 BACKOFF_RETRY_S  = 15   # wachttijd per retry (1–3)
 BACKOFF_PAUSE_S  = 60   # pauze na BACKOFF_CYCLE mislukte pogingen
 BACKOFF_CYCLE    = 3    # aantal retries vóór de langere pauze
+BACKOFF_JITTER_FRACTION = 0.2  # ±20%
+
+# Nacht-sprint-audit 26-12-2026 (sectie 7, "backoff/jitter"): zonder jitter
+# retryt elke klant die door dezelfde gedeelde storing getroffen wordt
+# (serverherstart, WireGuard-server-outage) in exact dezelfde seconde
+# opnieuw — bij honderden/duizenden klanten een "thundering herd" op het
+# moment dat de server net weer bereikbaar is. Jitter decorreleert dat
+# zonder de bedoelde 15s/60s-ritmiek structureel te veranderen.
+
+
+def _with_jitter(seconds: float) -> float:
+    if seconds <= 0:
+        return seconds
+    spread = seconds * BACKOFF_JITTER_FRACTION
+    return seconds + random.uniform(-spread, spread)
 
 # Hoeveel opeenvolgende volledige cycli zónder ooit een handshake te zien
 # voordat we concluderen dat dit waarschijnlijk geen tijdelijk probleem is,
@@ -683,8 +699,8 @@ def monitor() -> None:
                 log(f"activatie mislukt (poging {attempt}): {exc}")
                 set_status("error", f"activatie mislukt: {exc}")
                 supervisor_event("error", "activatie mislukt")
-                wait = min(300, 10 * attempt)
-                log(f"volgende poging over {wait}s")
+                wait = _with_jitter(min(300, 10 * attempt))
+                log(f"volgende poging over {wait:.0f}s")
                 time.sleep(wait)
     else:
         # Bestaande activatie hergebruiken — geen nieuwe code nodig
@@ -821,9 +837,9 @@ def monitor() -> None:
             else:
                 cycle_pos = (attempts - 1) % (BACKOFF_CYCLE + 1)
                 if cycle_pos < BACKOFF_CYCLE:
-                    backoff = BACKOFF_RETRY_S
+                    backoff = _with_jitter(BACKOFF_RETRY_S)
                 else:
-                    backoff = BACKOFF_PAUSE_S
+                    backoff = _with_jitter(BACKOFF_PAUSE_S)
                 log(f"tunnelfout: {exc} — {detail} — herstelactie over {backoff:.0f}s")
             set_status(new_state, detail, attempts=attempts)
             supervisor_event(new_state, detail)

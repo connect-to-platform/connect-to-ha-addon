@@ -142,3 +142,25 @@ def test_check_platform_tcp_true_against_local_listener(monkeypatch):
         assert mod.check_platform_tcp("ignored", timeout=1) is True
     finally:
         srv.close()
+
+
+def test_backoff_jitter_stays_within_configured_fraction():
+    """
+    Nacht-sprint-audit 26-12-2026 (sectie 7): zonder jitter retryen alle
+    klanten die door dezelfde gedeelde storing getroffen zijn in exact
+    dezelfde seconde — een thundering herd zodra de server weer bereikbaar
+    is. _with_jitter() moet rond de basiswaarde spreiden, nooit negatief
+    worden, en de basiswaarde zelf nooit exact teruggeven bij voldoende
+    herhaling (anders was de jitter zelf kapot/een no-op).
+    """
+    base = mod.BACKOFF_RETRY_S
+    spread = base * mod.BACKOFF_JITTER_FRACTION
+    samples = [mod._with_jitter(base) for _ in range(200)]
+    assert all(base - spread <= s <= base + spread for s in samples)
+    assert len(set(samples)) > 1
+
+
+def test_backoff_jitter_zero_stays_zero():
+    # NAT-wijziging: bewust 0s wachten (directe herverbinding) — jitter mag
+    # daar nooit per ongeluk een wachttijd van introduceren.
+    assert mod._with_jitter(0) == 0
