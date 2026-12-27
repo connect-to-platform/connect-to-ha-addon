@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import pathlib
 import socket
 import time
@@ -177,3 +178,102 @@ def test_resolve_platform_endpoint_uses_configured_value_when_set():
     # Omringende spaties (kopieer/plakfout in de add-on-configuratie) mogen niet
     # een subtiel andere host opleveren dan bedoeld.
     assert mod.resolve_platform_endpoint({"platform_endpoint": "  api.connect-to.nl  "}) == "api.connect-to.nl"
+
+
+# ── activate(): twee reële, onderling verschillende servercontracten ───────
+# (bevinding 27-12-2026, docs/HERMES_INTEGRATION_FINDINGS.md §7/§8) ─────────
+
+class _FakeUrlopenResponse:
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _patch_activate_plumbing(monkeypatch, response_payload, captured_requests=None):
+    monkeypatch.setattr(mod.socket, "getaddrinfo", lambda host, port, type=None: [(None, None, None, None, ("1.2.3.4", 443))])
+
+    def fake_check_output(args, text=False, input=None):
+        if args[:2] == ["wg", "genkey"]:
+            return "PRIVATEKEY\n"
+        if args[:2] == ["wg", "pubkey"]:
+            return "PUBLICKEY\n"
+        raise AssertionError(f"onverwachte subprocess-aanroep: {args}")
+
+    monkeypatch.setattr(mod.subprocess, "check_output", fake_check_output)
+
+    def fake_urlopen(req, timeout=None, context=None):
+        if captured_requests is not None:
+            captured_requests.append(json.loads(req.data.decode()))
+        return _FakeUrlopenResponse(response_payload)
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+
+def test_activate_request_sends_both_known_field_name_sets(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    requests = []
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.1.6", "server_public": "SRVPUB", "endpoint": "tunnel.connect-to.nl", "port": 51820,
+    }, captured_requests=requests)
+
+    mod.activate("ABCDEFGH234567AB", endpoint="tunnel.connect-to.nl")
+
+    assert requests == [{
+        "code": "ABCDEFGH234567AB", "wg_public": "PUBLICKEY",
+        "activation_code": "ABCDEFGH234567AB", "public_key": "PUBLICKEY",
+    }]
+
+
+def test_activate_parses_hcdash_style_response(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.1.6", "server_public": "SRVPUBHC", "endpoint": "gerard.connect-to.nl", "port": 51820,
+        "customer_slug": "gerard",
+    })
+
+    state = mod.activate("ABCDEFGH234567AB", endpoint="gerard.connect-to.nl")
+
+    assert state["server_public_key"] == "SRVPUBHC"
+    assert state["endpoint"] == "gerard.connect-to.nl"
+    assert state["port"] == 51820
+    assert state["customer_slug"] == "gerard"
+    assert state["address"] == "10.77.1.6"
+
+
+def test_activate_parses_api_v2_style_response(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.9.20", "server_public_key": "SRVPUBV2",
+        "endpoint": "tunnel.connect-to.nl:51820", "heartbeat_token": "HBTOKEN",
+        "slug": "klant-abc", "domain": "klant-abc.connect-to.nl",
+    })
+
+    state = mod.activate("ABCDEFGH234567AB", endpoint="api.connect-to.nl")
+
+    assert state["server_public_key"] == "SRVPUBV2"
+    assert state["endpoint"] == "tunnel.connect-to.nl"
+    assert state["port"] == 51820
+    assert state["customer_slug"] == "klant-abc"
+    assert state["heartbeat_token"] == "HBTOKEN"
+    assert state["address"] == "10.77.9.20"
+
+
+def test_activate_rejects_api_v2_response_with_malformed_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.9.20", "server_public_key": "SRVPUBV2", "endpoint": "geen-poort-hier",
+    })
+
+    try:
+        mod.activate("ABCDEFGH234567AB", endpoint="api.connect-to.nl")
+        assert False, "had moeten falen op het ontbrekende poortnummer"
+    except RuntimeError as exc:
+        assert "endpoint-formaat" in str(exc)

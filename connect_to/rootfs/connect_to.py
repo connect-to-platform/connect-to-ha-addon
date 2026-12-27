@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.3"
+ADDON_VERSION     = "0.4.4"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -207,7 +207,23 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
     public  = subprocess.check_output(["wg", "pubkey"], input=private, text=True).strip()
 
     log(f"activatie: verbinding met {url}…")
-    body = json.dumps({"code": code, "wg_public": public}, separators=(",", ":")).encode()
+    # Bevinding 27-12-2026 (docs/HERMES_INTEGRATION_FINDINGS.md §7/§8):
+    # dit platform kent nu twee activatiecontracten — hcdash's eigen
+    # {code, wg_public} en api-v2's {activation_code, public_key} — zonder
+    # vooraf te weten welke server dit verzoek daadwerkelijk ontvangt
+    # (bepaald door `endpoint`, niet door deze code). Beide veldnamen in
+    # hetzelfde verzoek sturen: een server die het ene paar niet kent,
+    # negeert onbekende JSON-velden (standaardgedrag van zowel hcdash als
+    # FastAPI/Pydantic hier, geverifieerd voor api-v2 in app/routers/
+    # customers.py::ActivateRequest — geen `extra="forbid"`). `ha_url`
+    # bewust NIET meegestuurd: geverifieerd dat app/services/activation.py
+    # ::activate_customer() dat veld ontvangt maar nergens gebruikt — de
+    # HA-poort wordt al server-zijdig vastgelegd bij het aanmaken van de
+    # klant (hcdash_client.create_customer(slug, ha_port=8123)).
+    body = json.dumps({
+        "code": code, "wg_public": public,
+        "activation_code": code, "public_key": public,
+    }, separators=(",", ":")).encode()
     req = urllib.request.Request(
         url, data=body, method="POST",
         headers={
@@ -226,22 +242,41 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
         log_net_error("activatie", exc)
         raise RuntimeError(f"verbindingsfout: {exc.reason}") from exc
 
-    required = {"tunnel_ip", "server_public", "endpoint", "port"}
-    missing = required - set(data)
-    if missing:
-        raise RuntimeError(f"server-antwoord mist velden: {missing}")
+    # Twee bekende, reële responsvormen (zie de toelichting bij de
+    # requestopbouw hierboven) — hcdash's `server_public`+losse `port`, of
+    # api-v2's `server_public_key`+samengevoegde "host:port"-`endpoint`.
+    # Op de aanwezigheid van `server_public_key` onderscheiden, niet op
+    # welk `endpoint` is aangeroepen: dat zegt niets over wélke server
+    # feitelijk antwoordt (bv. een reverse proxy/toekomstige migratie).
+    if "server_public_key" in data:
+        required = {"tunnel_ip", "server_public_key", "endpoint"}
+        missing = required - set(data)
+        if missing:
+            raise RuntimeError(f"server-antwoord (api-v2-vorm) mist velden: {missing}")
+        host, sep, port_txt = str(data["endpoint"]).rpartition(":")
+        if not sep or not port_txt.isdigit():
+            raise RuntimeError(f"onverwacht endpoint-formaat van server: {data['endpoint']!r}")
+        server_public, endpoint_host, endpoint_port = data["server_public_key"], host, int(port_txt)
+        customer_slug = data.get("slug", "")
+    else:
+        required = {"tunnel_ip", "server_public", "endpoint", "port"}
+        missing = required - set(data)
+        if missing:
+            raise RuntimeError(f"server-antwoord mist velden: {missing}")
+        server_public, endpoint_host, endpoint_port = data["server_public"], data["endpoint"], int(data["port"])
+        customer_slug = data.get("customer_slug", "")
 
     state = {
         "private_key":       private,
         "public_key":        public,
-        "server_public_key": data["server_public"],
+        "server_public_key": server_public,
         "address":           data["tunnel_ip"],
         "allowed_ips":       data.get("allowed_ips", ["10.77.0.1/32"]),
-        "endpoint":          data["endpoint"],
-        "port":              int(data["port"]),
+        "endpoint":          endpoint_host,
+        "port":              endpoint_port,
         "keepalive":         int(data.get("keepalive", KEEPALIVE_DEFAULT)),
         "ha_url":            data.get("ha_url", ""),
-        "customer_slug":     data.get("customer_slug", ""),
+        "customer_slug":     customer_slug,
         "heartbeat_token":   data.get("heartbeat_token", ""),
         "activated_at":      int(time.time()),
     }
