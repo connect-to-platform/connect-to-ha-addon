@@ -1,0 +1,64 @@
+name: CI
+
+# Bouwt en test de add-on bij elke push/PR naar main en master.
+#
+# Bewust GEEN registry-push (geen ghcr.io/Docker Hub-publicatie): de
+# add-on heeft geen `image:`-veld in config.yaml, dus Home Assistant
+# Supervisor bouwt de image lokaal op het apparaat van de klant zelf
+# vanuit de Dockerfile — dat is vandaag al de volledige, werkende
+# distributiemethode en vereist geen registry. Een registry-gebaseerde
+# distributie (met pre-gebouwde images per architectuur) is een bewuste
+# architectuurkeuze die bij Gerard/Hermes ligt, niet iets om hier
+# stilzwijgend in te bouwen. Deze workflow bewaakt dus alleen dat de
+# Dockerfile op beide doelarchitecturen daadwerkelijk blijft bouwen, en
+# dat de Python-tests slagen — zodat een kapotte commit nooit naar de
+# publieke add-on-repository gaat.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    name: Python-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Installeer testafhankelijkheden
+        run: pip install pytest
+      - name: Compileer connect_to.py (syntaxcontrole)
+        run: python -m py_compile connect_to/rootfs/connect_to.py
+      - name: Draai testsuite
+        run: pytest tests/test_connect_to.py -v
+
+  lint-addon-metadata:
+    name: Validatie config.yaml/repository.json
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: config.yaml is geldige YAML
+        run: python3 -c "import yaml; yaml.safe_load(open('connect_to/config.yaml'))"
+      - name: repository.json is geldige JSON
+        run: python3 -c "import json; json.load(open('repository.json'))"
+
+  build-docker:
+    name: Docker-build (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Bouw image (zonder te pushen)
+        uses: docker/build-push-action@v5
+        with:
+          context: connect_to
+          platforms: ${{ matrix.platform }}
+          push: false
