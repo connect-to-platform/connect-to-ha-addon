@@ -277,3 +277,107 @@ def test_activate_rejects_api_v2_response_with_malformed_endpoint(monkeypatch, t
         assert False, "had moeten falen op het ontbrekende poortnummer"
     except RuntimeError as exc:
         assert "endpoint-formaat" in str(exc)
+
+
+def test_activate_marks_contract_for_later_heartbeat_routing(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.9.20", "server_public_key": "SRVPUBV2", "endpoint": "api.connect-to.nl:51820",
+    })
+    state = mod.activate("ABCDEFGH234567AB", endpoint="api.connect-to.nl")
+    assert state["contract"] == "api-v2"
+
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state2.json"))
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.1.6", "server_public": "SRVPUBHC", "endpoint": "gerard.connect-to.nl", "port": 51820,
+    })
+    state2 = mod.activate("ABCDEFGH234567AB", endpoint="gerard.connect-to.nl")
+    assert state2["contract"] == "hcdash"
+
+
+# ── heartbeat(): zelfde contractonderscheid als activate() ─────────────────
+
+def test_heartbeat_uses_hcdash_bearer_contract_when_marked_hcdash(monkeypatch):
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
+        captured["body"] = json.loads(req.data.decode())
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    ok = mod.heartbeat({"heartbeat_token": "TOK1", "endpoint": "gerard.connect-to.nl", "address": "10.77.1.6/32", "contract": "hcdash"})
+    assert ok is True
+    assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
+    assert captured["headers"]["authorization"] == "Bearer TOK1"
+    assert captured["body"] == {"tunnel_ip": "10.77.1.6", "addon_version": mod.ADDON_VERSION}
+
+
+def test_heartbeat_uses_api_v2_token_in_body_when_marked_api_v2(monkeypatch):
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
+        captured["body"] = json.loads(req.data.decode())
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    ok = mod.heartbeat({"heartbeat_token": "TOK2", "endpoint": "api.connect-to.nl", "address": "10.77.9.20/32", "customer_slug": "klant-xyz", "contract": "api-v2"})
+    assert ok is True
+    assert captured["url"] == "https://api.connect-to.nl/api/v2/customers/klant-xyz/heartbeat"
+    assert "authorization" not in captured["headers"]
+    assert captured["body"] == {"heartbeat_token": "TOK2"}
+
+
+def test_heartbeat_defaults_to_hcdash_contract_for_old_state_without_the_field(monkeypatch):
+    """Een state.json van vóór v0.4.4 (geen "contract"-sleutel) mag niet
+    plots een andere URL/body-vorm gebruiken — exact het oude gedrag."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    mod.heartbeat({"heartbeat_token": "TOK3", "endpoint": "gerard.connect-to.nl", "address": "10.77.1.6/32"})
+    assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
+
+
+def test_register_new_token_skips_for_api_v2_contract(monkeypatch):
+    """Nog geen equivalent herstelmechanisme bij api-v2 — mag nooit
+    hcdash's interne 10.77.0.1:8088-adres aanroepen voor zo'n klant."""
+    def fail_if_called(req, timeout=None):
+        raise AssertionError("mag niet aangeroepen worden voor een api-v2-klant")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fail_if_called)
+    result = mod.register_new_token({"contract": "api-v2", "address": "10.77.9.20/32"})
+    assert result is None

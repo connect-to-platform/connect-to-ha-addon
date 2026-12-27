@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.4"
+ADDON_VERSION     = "0.4.5"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -258,6 +258,7 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
             raise RuntimeError(f"onverwacht endpoint-formaat van server: {data['endpoint']!r}")
         server_public, endpoint_host, endpoint_port = data["server_public_key"], host, int(port_txt)
         customer_slug = data.get("slug", "")
+        contract = "api-v2"
     else:
         required = {"tunnel_ip", "server_public", "endpoint", "port"}
         missing = required - set(data)
@@ -265,6 +266,7 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
             raise RuntimeError(f"server-antwoord mist velden: {missing}")
         server_public, endpoint_host, endpoint_port = data["server_public"], data["endpoint"], int(data["port"])
         customer_slug = data.get("customer_slug", "")
+        contract = "hcdash"
 
     state = {
         "private_key":       private,
@@ -278,6 +280,12 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
         "ha_url":            data.get("ha_url", ""),
         "customer_slug":     customer_slug,
         "heartbeat_token":   data.get("heartbeat_token", ""),
+        # Welk contract tijdens activatie is herkend (zie hierboven) — nodig
+        # zodat heartbeat() hieronder weet welke server-URL/-body-vorm te
+        # gebruiken. Oude state.json-bestanden (vóór deze wijziging, v0.4.4-)
+        # hebben dit veld niet: heartbeat() valt dan terug op "hcdash",
+        # exact het gedrag van vóór deze fix.
+        "contract":          contract,
         "activated_at":      int(time.time()),
     }
     save_json(STATE, state)
@@ -300,8 +308,20 @@ def register_new_token(state: dict) -> str | None:
     overigens géén bewijs van private-key-bezit zijn).
 
     Retourneert het plain token bij succes, anders None.
+
+    BEKENDE BEPERKING (27-12-2026, zie docs/HERMES_INTEGRATION_FINDINGS.md
+    §7/§8): dit roept altijd hcdash's eigen interne adres aan
+    (10.77.0.1:8088), ongeacht `state["contract"]` — er bestaat nog geen
+    equivalent herstelmechanisme bij api-v2. Voor een api-v2-klant die dit
+    nodig heeft (zeldzaam: alleen als heartbeat_token ná een succesvolle
+    activatie alsnog ontbreekt/corrupt raakt) faalt dit dus altijd — bewust
+    niet zelf een nieuw, ongetest api-v2-endpoint hiervoor verzonnen.
     """
     import secrets as _sec
+
+    if state.get("contract") == "api-v2":
+        log("token-herstel overgeslagen: nog geen equivalent mechanisme bij api-v2 (zie connect_to.py::register_new_token)")
+        return None
 
     tunnel_ip = state.get("address", "").split("/")[0]
     if not tunnel_ip:
@@ -347,20 +367,30 @@ def heartbeat(state: dict) -> bool:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
     endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
-    url = f"https://{endpoint}/api/v1/heartbeat"
-    body = json.dumps(
-        {"tunnel_ip": state.get("address", "").split("/")[0],
-         "addon_version": ADDON_VERSION},
-        separators=(",", ":"),
-    ).encode()
-    req = urllib.request.Request(
-        url, data=body, method="POST",
-        headers={
+    # Zelfde onderscheid als in activate() hierboven — welk contract bij
+    # deze activatie is herkend (ontbrekend bij een state.json van vóór
+    # v0.4.4: valt dan terug op "hcdash", het oude, enige gedrag).
+    if state.get("contract") == "api-v2":
+        slug = state.get("customer_slug", "")
+        url = f"https://{endpoint}/api/v2/customers/{slug}/heartbeat"
+        body = json.dumps({"heartbeat_token": token}, separators=(",", ":")).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
+        }
+    else:
+        url = f"https://{endpoint}/api/v1/heartbeat"
+        body = json.dumps(
+            {"tunnel_ip": state.get("address", "").split("/")[0],
+             "addon_version": ADDON_VERSION},
+            separators=(",", ":"),
+        ).encode()
+        headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
-        },
-    )
+        }
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
