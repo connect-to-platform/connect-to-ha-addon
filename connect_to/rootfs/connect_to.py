@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.5"
+ADDON_VERSION     = "0.4.6"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -193,14 +193,26 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
     Genereert WireGuard-sleutelpaar lokaal, registreert publieke sleutel bij server.
     Bewaart alle verbindingsparameters persistent in /data/state.json.
     """
-    url = f"https://{endpoint}/api/v1/activate"
+    # platform_endpoint mag ook een volledige URL zijn (http:// of https://)
+    # voor acceptance-tests zonder DNS-wijzigingen of interne certificaten.
+    if endpoint.startswith(("http://", "https://")):
+        base = endpoint.rstrip("/")
+        url = f"{base}/api/v1/activate"
+        _host = endpoint.split("//", 1)[1].split("/")[0].split(":")[0]
+        ctx_insecure = endpoint.startswith("http://")
+    else:
+        base = f"https://{endpoint}"
+        url = f"{base}/api/v1/activate"
+        _host = endpoint
+        ctx_insecure = False
 
-    log(f"activatie: DNS-lookup voor {endpoint}…")
+    log(f"activatie: DNS-lookup voor {_host}…")
     try:
-        ip = socket.getaddrinfo(endpoint, 443, type=socket.SOCK_STREAM)[0][4][0]
-        log(f"activatie: {endpoint} → {ip}")
+        _port = 80 if ctx_insecure else 443
+        ip = socket.getaddrinfo(_host, _port, type=socket.SOCK_STREAM)[0][4][0]
+        log(f"activatie: {_host} → {ip}")
     except socket.gaierror as exc:
-        raise RuntimeError(f"DNS mislukt voor {endpoint}: {exc}") from exc
+        raise RuntimeError(f"DNS mislukt voor {_host}: {exc}") from exc
 
     log("activatie: WireGuard-sleutelpaar lokaal aanmaken…")
     private = subprocess.check_output(["wg", "genkey"], text=True).strip()
@@ -231,7 +243,7 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
         },
     )
-    ctx = ssl.create_default_context()
+    ctx = None if ctx_insecure else ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
             data = json.load(resp)
@@ -286,6 +298,13 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
         # hebben dit veld niet: heartbeat() valt dan terug op "hcdash",
         # exact het gedrag van vóór deze fix.
         "contract":          contract,
+        # Onthoud het http(s)-onderscheid van hierboven zodat heartbeat()
+        # hieronder dezelfde keuze maakt — anders zou een geslaagde
+        # onbeveiligde testactivatie alsnog bij elke heartbeat stuklopen op
+        # een https-verzoek naar een server die alleen http aanbiedt. Oude
+        # state.json-bestanden hebben dit veld niet: valt dan terug op
+        # https, exact het gedrag van vóór deze fix.
+        "insecure":          ctx_insecure,
         "activated_at":      int(time.time()),
     }
     save_json(STATE, state)
@@ -367,19 +386,25 @@ def heartbeat(state: dict) -> bool:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
     endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
+    # Zelfde http(s)-keuze als bij activate() hierboven onthouden (zie de
+    # toelichting bij "insecure" in de state-opbouw) — anders zou een
+    # geslaagde onbeveiligde testactivatie bij elke heartbeat alsnog een
+    # https-verzoek sturen naar een server die alleen http aanbiedt.
+    scheme = "http" if state.get("insecure") else "https"
+    ctx = None if state.get("insecure") else ssl.create_default_context()
     # Zelfde onderscheid als in activate() hierboven — welk contract bij
     # deze activatie is herkend (ontbrekend bij een state.json van vóór
     # v0.4.4: valt dan terug op "hcdash", het oude, enige gedrag).
     if state.get("contract") == "api-v2":
         slug = state.get("customer_slug", "")
-        url = f"https://{endpoint}/api/v2/customers/{slug}/heartbeat"
+        url = f"{scheme}://{endpoint}/api/v2/customers/{slug}/heartbeat"
         body = json.dumps({"heartbeat_token": token}, separators=(",", ":")).encode()
         headers = {
             "Content-Type": "application/json",
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
         }
     else:
-        url = f"https://{endpoint}/api/v1/heartbeat"
+        url = f"{scheme}://{endpoint}/api/v1/heartbeat"
         body = json.dumps(
             {"tunnel_ip": state.get("address", "").split("/")[0],
              "addon_version": ADDON_VERSION},
@@ -392,7 +417,7 @@ def heartbeat(state: dict) -> bool:
         }
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
             resp.read()
         log("heartbeat OK")
         return True

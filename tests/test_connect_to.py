@@ -308,7 +308,7 @@ def test_heartbeat_uses_hcdash_bearer_contract_when_marked_hcdash(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, timeout=None, context=None):
         captured["url"] = req.full_url
         captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
         captured["body"] = json.loads(req.data.decode())
@@ -334,7 +334,7 @@ def test_heartbeat_uses_api_v2_token_in_body_when_marked_api_v2(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, timeout=None, context=None):
         captured["url"] = req.full_url
         captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
         captured["body"] = json.loads(req.data.decode())
@@ -362,7 +362,7 @@ def test_heartbeat_defaults_to_hcdash_contract_for_old_state_without_the_field(m
         def __exit__(self, *exc):
             return False
 
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, timeout=None, context=None):
         captured["url"] = req.full_url
         return _Resp()
 
@@ -381,3 +381,129 @@ def test_register_new_token_skips_for_api_v2_contract(monkeypatch):
     monkeypatch.setattr(mod.urllib.request, "urlopen", fail_if_called)
     result = mod.register_new_token({"contract": "api-v2", "address": "10.77.9.20/32"})
     assert result is None
+
+
+# ── endpoint als volledige http(s)-URL (acceptance-tests zonder DNS/TLS) ───
+
+def test_activate_accepts_a_plain_http_url_as_endpoint_for_insecure_testing(monkeypatch, tmp_path):
+    """platform_endpoint mag een volledige http://host:poort-URL zijn,
+    zodat een isolatietest zonder DNS-wijzigingen of interne certificaten
+    kan — de DNS-lookup/TCP-verbinding moet dan de kale host gebruiken,
+    niet de hele URL, en er mag geen TLS-context meegegeven worden."""
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    captured_hosts = []
+
+    def fake_getaddrinfo(host, port, type=None):
+        captured_hosts.append((host, port))
+        return [(None, None, None, None, ("1.2.3.4", port))]
+
+    monkeypatch.setattr(mod.socket, "getaddrinfo", fake_getaddrinfo)
+    captured_requests = []
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.9.20", "server_public_key": "SRVPUBV2", "endpoint": "127.0.0.1:51820",
+    }, captured_requests=captured_requests)
+    # _patch_activate_plumbing herstelt socket.getaddrinfo naar een vaste
+    # lambda — opnieuw overschrijven na die aanroep zodat de host/poort
+    # bruikbaar vastgelegd worden voor deze test.
+    monkeypatch.setattr(mod.socket, "getaddrinfo", fake_getaddrinfo)
+    captured_ctx = {}
+    real_urlopen = mod.urllib.request.urlopen
+
+    def fake_urlopen_capture_ctx(req, timeout=None, context=None):
+        captured_ctx["context"] = context
+        captured_ctx["url"] = req.full_url
+        return real_urlopen(req, timeout=timeout, context=context)
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen_capture_ctx)
+
+    state = mod.activate("ABCDEFGH234567AB", endpoint="http://127.0.0.1:9000")
+
+    assert captured_hosts == [("127.0.0.1", 80)]
+    assert captured_ctx["url"] == "http://127.0.0.1:9000/api/v1/activate"
+    assert captured_ctx["context"] is None
+    assert state["insecure"] is True
+
+
+def test_activate_accepts_a_full_https_url_as_endpoint(monkeypatch, tmp_path):
+    """Een expliciete https://-URL werkt ook (niet alleen kale hostnamen)
+    en blijft gewoon de echte TLS-context gebruiken."""
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+
+    def fake_getaddrinfo(host, port, type=None):
+        return [(None, None, None, None, ("1.2.3.4", port))]
+
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.9.20", "server_public_key": "SRVPUBV2", "endpoint": "127.0.0.1:51820",
+    })
+    monkeypatch.setattr(mod.socket, "getaddrinfo", fake_getaddrinfo)
+    captured_ctx = {}
+    real_urlopen = mod.urllib.request.urlopen
+
+    def fake_urlopen_capture_ctx(req, timeout=None, context=None):
+        captured_ctx["context"] = context
+        captured_ctx["url"] = req.full_url
+        return real_urlopen(req, timeout=timeout, context=context)
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen_capture_ctx)
+
+    state = mod.activate("ABCDEFGH234567AB", endpoint="https://test.connect-to.nl:8443")
+
+    assert captured_ctx["url"] == "https://test.connect-to.nl:8443/api/v1/activate"
+    assert captured_ctx["context"] is not None
+    assert state["insecure"] is False
+
+
+def test_heartbeat_uses_http_without_tls_when_state_marked_insecure(monkeypatch):
+    """Na een geslaagde onbeveiligde testactivatie moet heartbeat() ook
+    http gebruiken — anders loopt elke heartbeat na een geslaagde
+    testactivatie alsnog vast op een https-verzoek naar een server die
+    alleen http aanbiedt."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["url"] = req.full_url
+        captured["context"] = context
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    ok = mod.heartbeat({
+        "heartbeat_token": "TOK4", "endpoint": "127.0.0.1:9000", "address": "10.77.9.20/32",
+        "customer_slug": "klant-test", "contract": "api-v2", "insecure": True,
+    })
+    assert ok is True
+    assert captured["url"] == "http://127.0.0.1:9000/api/v2/customers/klant-test/heartbeat"
+    assert captured["context"] is None
+
+
+def test_heartbeat_defaults_to_https_when_insecure_field_is_absent(monkeypatch):
+    """Een state.json van vóór deze wijziging heeft geen 'insecure'-veld —
+    moet gewoon https blijven gebruiken, exact het oude gedrag."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["url"] = req.full_url
+        captured["context"] = context
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    mod.heartbeat({"heartbeat_token": "TOK5", "endpoint": "gerard.connect-to.nl", "address": "10.77.1.6/32"})
+    assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
+    assert captured["context"] is not None
