@@ -99,6 +99,25 @@ en `test_heartbeat_defaults_to_https_when_insecure_field_is_absent`.
 4. Geen databasemigratie om terug te draaien (zie hierboven — alleen
    state.json, zelfbeschrijvend).
 
+### Daadwerkelijk getest, niet alleen aangenomen (27-12-2026)
+
+Op Gerards expliciete verzoek ("test upgrade en rollback van de add-on
+daadwerkelijk") is dit niet alleen door code te lezen geverifieerd, maar
+uitgevoerd:
+
+- **Upgrade** (v0.3.8 → v0.4.6, bestaande klant zonder herinstallatie):
+  `test_heartbeat_defaults_to_hcdash_contract_for_old_state_without_the_field`
+  en `test_heartbeat_defaults_to_https_when_insecure_field_is_absent`
+  draaien de ECHTE v0.4.6 `heartbeat()`-functie tegen een v0.3.8-vormig
+  `state.json` (geen `contract`/`insecure`-veld) — beide groen.
+- **Rollback** (v0.4.6 → v0.3.8, state.json niet teruggedraaid): v0.3.8
+  uitgecheckt in een losse git-worktree, de ECHTE v0.3.8 `heartbeat()`
+  rechtstreeks aangeroepen met een v0.4.6-vormig `state.json`
+  (mét `contract`/`insecure`-velden die v0.3.8 nooit kende) — voltooit
+  zonder fout ("heartbeat OK"), want v0.3.8's `state.get(...)` negeert
+  onbekende extra velden simpelweg. Rollback is dus ook zonder
+  state.json-reset veilig.
+
 ## Testoverzicht bij deze tag
 
 ```
