@@ -37,5 +37,11 @@ options:
 schema:
   activation_code: str
   platform_endpoint: "str?"
+  # Alleen voor Hermes' geïsoleerde acceptatietests — NOOIT gebruiken in
+  # een commerciële installatie. Zie connect_to.py::resolve_platform_endpoint:
+  # een platform_endpoint die met http:// begint wordt zonder deze TWEE
+  # velden altijd automatisch teruggezet naar https, wat er ook staat.
+  insecure_test_mode: "bool?"
+  insecure_test_token: "str?"
 
 homeassistant: "2022.1.0"

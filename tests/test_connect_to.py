@@ -180,6 +180,33 @@ def test_resolve_platform_endpoint_uses_configured_value_when_set():
     assert mod.resolve_platform_endpoint({"platform_endpoint": "  api.connect-to.nl  "}) == "api.connect-to.nl"
 
 
+def test_resolve_platform_endpoint_never_honors_plain_http_without_both_test_flags():
+    """VEILIGHEIDSGRENS (27-12-2026): een commerciële klant die per ongeluk
+    'http://...' invult, mag nooit zijn activatiecode in platte tekst
+    versturen — zonder insecure_test_mode+insecure_test_token wordt dit
+    altijd teruggezet naar de kale hostnaam (activate() valt dan terug op
+    https)."""
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "http://evil.example.com"}) == "evil.example.com"
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "http://127.0.0.1:9000", "insecure_test_mode": True}) == "127.0.0.1:9000"
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "http://127.0.0.1:9000", "insecure_test_token": "abc"}) == "127.0.0.1:9000"
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "http://127.0.0.1:9000", "insecure_test_mode": True, "insecure_test_token": ""}) == "127.0.0.1:9000"
+
+
+def test_resolve_platform_endpoint_honors_plain_http_only_with_both_test_flags_set():
+    result = mod.resolve_platform_endpoint({
+        "platform_endpoint": "http://127.0.0.1:9000",
+        "insecure_test_mode": True,
+        "insecure_test_token": "hermes-isolated-test-2026",
+    })
+    assert result == "http://127.0.0.1:9000"
+
+
+def test_resolve_platform_endpoint_always_honors_explicit_https():
+    """https:// moet altijd werken, ongeacht de test-vlaggen — dit is nooit
+    het onveilige pad."""
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "https://api.connect-to.nl:8443"}) == "https://api.connect-to.nl:8443"
+
+
 # ── activate(): twee reële, onderling verschillende servercontracten ───────
 # (bevinding 27-12-2026, docs/HERMES_INTEGRATION_FINDINGS.md §7/§8) ─────────
 

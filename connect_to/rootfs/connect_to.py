@@ -174,8 +174,35 @@ def get_activation_code(opts: dict) -> str | None:
 
 def resolve_platform_endpoint(opts: dict) -> str:
     """Leeg/ontbrekend `platform_endpoint` → PLATFORM_ENDPOINT_DEFAULT (zie
-    daar voor de achtergrond); een ingevulde waarde wint altijd."""
-    return str(opts.get("platform_endpoint") or "").strip() or PLATFORM_ENDPOINT_DEFAULT
+    daar voor de achtergrond); een ingevulde waarde wint altijd.
+
+    VEILIGHEIDSGRENS (27-12-2026, zie docs/HERMES_INTEGRATION_FINDINGS.md):
+    activate()/heartbeat() ondersteunen sinds vandaag ook een expliciete
+    http://-URL, puur om Hermes' geïsoleerde acceptatietest zonder DNS/TLS
+    mogelijk te maken. Dat mag NOOIT onbedoeld in een echte, commerciële
+    installatie terechtkomen — een klant die per ongeluk "http://..." typt
+    in plaats van een hostnaam zou anders zijn activatiecode in platte
+    tekst versturen. Daarom wordt een http://-endpoint hier altijd
+    teruggezet naar een kale hostnaam (→ activate() valt dan terug op zijn
+    eigen, altijd-https-standaardgedrag) TENZIJ BEIDE aparte, bewust
+    verborgen (alleen via schema, niet in de standaard-UI) velden gezet
+    zijn: insecure_test_mode=true ÉN een niet-lege insecure_test_token.
+    Die token wordt nergens tegen gevalideerd — het doel is uitsluitend
+    twee aparte, bewuste handelingen vereisen, geen echte authenticatie."""
+    endpoint = str(opts.get("platform_endpoint") or "").strip() or PLATFORM_ENDPOINT_DEFAULT
+    if endpoint.startswith("http://"):
+        authorized = bool(opts.get("insecure_test_mode")) and bool(str(opts.get("insecure_test_token") or "").strip())
+        if not authorized:
+            log(
+                "WAARSCHUWING: platform_endpoint begint met http://, maar "
+                "insecure_test_mode+insecure_test_token zijn niet allebei "
+                "gezet — onbeveiligde verbindingen worden nooit impliciet "
+                "toegestaan. Val terug op https voor dezelfde hostnaam."
+            )
+            endpoint = endpoint[len("http://"):]
+        else:
+            log("insecure_test_mode actief — platform_endpoint gebruikt http:// zonder TLS (uitsluitend voor geïsoleerde acceptatietests)")
+    return endpoint
 
 
 def supervisor_event(state: str, detail: str) -> None:
