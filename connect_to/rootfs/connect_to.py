@@ -35,11 +35,24 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.2"
-# TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
-# gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
-# geen geschikt algemeen platformendpoint voor productie.
-PLATFORM_ENDPOINT = "gerard.connect-to.nl"
+ADDON_VERSION     = "0.4.3"
+# Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
+# bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
+# constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
+# een algemeen platformendpoint. Een nieuwe klant die dezelfde add-on
+# installeert zou daardoor ALTIJD tegen Gerards eigen adres proberen te
+# activeren, wat alleen kan werken als dat adres toevallig ook een voor
+# hem geldige activatiecode herkent — dat is nooit het geval.
+#
+# Fix (zonder zelf te gokken welke productiehost/-contract correct is —
+# dat vereist afstemming met Hermes, zie het genoemde document §3/§6):
+# instelbaar gemaakt via de add-on-configuratie (`platform_endpoint`,
+# optioneel, valt terug op dezelfde waarde als voorheen) — zodat het
+# juiste adres straks via een configuratiewijziging gezet kan worden,
+# zonder een nieuwe add-on-release nodig te maken. Het gedrag voor een
+# bestaande installatie (Gerard zelf) blijft ongewijzigd: geen waarde
+# ingevuld = exact dezelfde constante als voorheen.
+PLATFORM_ENDPOINT_DEFAULT = "gerard.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
 CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 
@@ -159,6 +172,12 @@ def get_activation_code(opts: dict) -> str | None:
     return code
 
 
+def resolve_platform_endpoint(opts: dict) -> str:
+    """Leeg/ontbrekend `platform_endpoint` → PLATFORM_ENDPOINT_DEFAULT (zie
+    daar voor de achtergrond); een ingevulde waarde wint altijd."""
+    return str(opts.get("platform_endpoint") or "").strip() or PLATFORM_ENDPOINT_DEFAULT
+
+
 def supervisor_event(state: str, detail: str) -> None:
     try:
         with open("/run/supervisor_events", "w", encoding="utf-8") as f:
@@ -169,12 +188,11 @@ def supervisor_event(state: str, detail: str) -> None:
 
 # ── activatie ─────────────────────────────────────────────────────────────────
 
-def activate(code: str) -> dict:
+def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
     """Eenmalige activatie via platform-API.
     Genereert WireGuard-sleutelpaar lokaal, registreert publieke sleutel bij server.
     Bewaart alle verbindingsparameters persistent in /data/state.json.
     """
-    endpoint = PLATFORM_ENDPOINT
     url = f"https://{endpoint}/api/v1/activate"
 
     log(f"activatie: DNS-lookup voor {endpoint}…")
@@ -293,7 +311,7 @@ def heartbeat(state: dict) -> bool:
     if not token:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
-    endpoint = state.get("endpoint", PLATFORM_ENDPOINT)
+    endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
     url = f"https://{endpoint}/api/v1/heartbeat"
     body = json.dumps(
         {"tunnel_ip": state.get("address", "").split("/")[0],
@@ -615,7 +633,7 @@ def diagnose(state: dict, *, had_connection: bool, ever_handshake_this_cycle: bo
       van stilzwijgend te blijven "herstellen".
     - automatisch_herstellen: normale, verwachte tussentoestand.
     """
-    host = state.get("endpoint") or PLATFORM_ENDPOINT
+    host = state.get("endpoint") or PLATFORM_ENDPOINT_DEFAULT
 
     if not check_dns(host):
         return (
@@ -655,10 +673,13 @@ def diagnose(state: dict, *, had_connection: bool, ever_handshake_this_cycle: bo
 
 def monitor() -> None:
     log(f"Connect-To add-on v{ADDON_VERSION} gestart")
-    log(f"platform: {PLATFORM_ENDPOINT}")
 
-    # Lees configuratie — enige vereiste instelling: activation_code
+    # Lees configuratie — verplicht: activation_code. Optioneel:
+    # platform_endpoint (zie PLATFORM_ENDPOINT_DEFAULT hierboven voor de
+    # reden) — leeg/ontbrekend = ongewijzigd gedrag t.o.v. voorheen.
     opts = load_json(CONFIG, {})
+    platform_endpoint = resolve_platform_endpoint(opts)
+    log(f"platform: {platform_endpoint}")
     try:
         code = get_activation_code(opts)
     except ValueError as exc:
@@ -693,7 +714,7 @@ def monitor() -> None:
             attempt += 1
             log(f"activatiepoging {attempt}…")
             try:
-                state = activate(code)
+                state = activate(code, platform_endpoint)
                 break
             except Exception as exc:
                 log(f"activatie mislukt (poging {attempt}): {exc}")

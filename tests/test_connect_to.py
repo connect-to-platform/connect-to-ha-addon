@@ -164,3 +164,16 @@ def test_backoff_jitter_zero_stays_zero():
     # NAT-wijziging: bewust 0s wachten (directe herverbinding) — jitter mag
     # daar nooit per ongeluk een wachttijd van introduceren.
     assert mod._with_jitter(0) == 0
+
+
+def test_resolve_platform_endpoint_falls_back_to_default_when_empty():
+    assert mod.resolve_platform_endpoint({}) == mod.PLATFORM_ENDPOINT_DEFAULT
+    assert mod.resolve_platform_endpoint({"platform_endpoint": ""}) == mod.PLATFORM_ENDPOINT_DEFAULT
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "   "}) == mod.PLATFORM_ENDPOINT_DEFAULT
+
+
+def test_resolve_platform_endpoint_uses_configured_value_when_set():
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "api.connect-to.nl"}) == "api.connect-to.nl"
+    # Omringende spaties (kopieer/plakfout in de add-on-configuratie) mogen niet
+    # een subtiel andere host opleveren dan bedoeld.
+    assert mod.resolve_platform_endpoint({"platform_endpoint": "  api.connect-to.nl  "}) == "api.connect-to.nl"
