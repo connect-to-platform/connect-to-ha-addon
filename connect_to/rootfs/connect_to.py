@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.6"
+ADDON_VERSION     = "0.4.7"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -44,15 +44,25 @@ ADDON_VERSION     = "0.4.6"
 # activeren, wat alleen kan werken als dat adres toevallig ook een voor
 # hem geldige activatiecode herkent — dat is nooit het geval.
 #
-# Fix (zonder zelf te gokken welke productiehost/-contract correct is —
-# dat vereist afstemming met Hermes, zie het genoemde document §3/§6):
-# instelbaar gemaakt via de add-on-configuratie (`platform_endpoint`,
-# optioneel, valt terug op dezelfde waarde als voorheen) — zodat het
-# juiste adres straks via een configuratiewijziging gezet kan worden,
-# zonder een nieuwe add-on-release nodig te maken. Het gedrag voor een
-# bestaande installatie (Gerard zelf) blijft ongewijzigd: geen waarde
-# ingevuld = exact dezelfde constante als voorheen.
-PLATFORM_ENDPOINT_DEFAULT = "gerard.connect-to.nl"
+# Eerste fix (27-12-2026, zonder zelf te gokken welke productiehost/
+# -contract correct is): instelbaar gemaakt via de add-on-configuratie
+# (`platform_endpoint`, optioneel) i.p.v. de standaardwaarde zelf meteen
+# te wijzigen.
+#
+# 28-12-2026: Gerard heeft de openstaande vraag zelf beantwoord ("gebruik
+# api.connect-to.nl als standaard productie-activatieserver", CONN-0018) —
+# de standaardwaarde hieronder is nu bijgewerkt. Achterwaartse compatibiliteit
+# geverifieerd (zie tests/test_connect_to.py::
+# test_existing_installation_heartbeat_unaffected_by_default_endpoint_change):
+# heartbeat()/reconnect lezen altijd het al in state.json opgeslagen
+# `endpoint` (vastgelegd bij activate(), zie resolve_platform_endpoint()
+# wordt alleen bij een NIEUWE activatie aangeroepen) — een bestaande
+# installatie (zoals Gerards eigen, nooit expliciet `platform_endpoint`
+# ingevuld) blijft dus gewoon zijn eigen, al bestaande endpoint gebruiken
+# en merkt niets van deze wijziging. Reikwijdte vóór publicatie van déze
+# nieuwe standaardwaarde zelf niet vanaf dit (interne, geen publieke
+# netwerktoegang) ontwikkelsysteem bevestigd — zie CONN-0018-update.
+PLATFORM_ENDPOINT_DEFAULT = "api.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
 CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 

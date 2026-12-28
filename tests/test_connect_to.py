@@ -207,6 +207,37 @@ def test_resolve_platform_endpoint_always_honors_explicit_https():
     assert mod.resolve_platform_endpoint({"platform_endpoint": "https://api.connect-to.nl:8443"}) == "https://api.connect-to.nl:8443"
 
 
+def test_existing_installation_heartbeat_unaffected_by_default_endpoint_change(monkeypatch):
+    """Achterwaartse compatibiliteit (Gerards expliciete aandachtspunt bij
+    CONN-0018, 28-12-2026): PLATFORM_ENDPOINT_DEFAULT is gewijzigd van zijn
+    persoonlijke domein naar het algemene platform-adres. heartbeat() leest
+    altijd het al-opgeslagen `state["endpoint"]` (vastgelegd bij activatie,
+    zie activate()) en roept resolve_platform_endpoint()/PLATFORM_ENDPOINT_
+    DEFAULT nooit opnieuw aan -- een bestaande, al geactiveerde installatie
+    (zoals Gerards eigen) blijft dus altijd zijn eigen, oorspronkelijke
+    endpoint gebruiken, ongeacht wat de standaardwaarde later wordt."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(mod, "PLATFORM_ENDPOINT_DEFAULT", "een-heel-ander-adres.example.invalid")
+
+    ok = mod.heartbeat({"heartbeat_token": "TOK-OLD", "endpoint": "gerard.connect-to.nl", "address": "10.77.1.6/32", "contract": "hcdash"})
+    assert ok is True
+    assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
+
+
 # ── activate(): twee reële, onderling verschillende servercontracten ───────
 # (bevinding 27-12-2026, docs/HERMES_INTEGRATION_FINDINGS.md §7/§8) ─────────
 
