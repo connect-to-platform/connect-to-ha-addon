@@ -24,7 +24,7 @@ ingress: false
 # aan ("watchdog-status: false" tijdens het incident van 25-12-2026) — de
 # interne lus herstelt zelf de tunnel, maar niets ving een eventuele
 # vastgelopen container zelf op.
-watchdog: http://[HOST]:8099/healthz
+watchdog: http://[HOST]:8080/healthz
 
 options:
   activation_code: ""

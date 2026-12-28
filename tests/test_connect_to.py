@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import pathlib
+import re
 import socket
 import time
 
@@ -565,3 +566,27 @@ def test_heartbeat_defaults_to_https_when_insecure_field_is_absent(monkeypatch):
     mod.heartbeat({"heartbeat_token": "TOK5", "endpoint": "gerard.connect-to.nl", "address": "10.77.1.6/32"})
     assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
     assert captured["context"] is not None
+
+
+def test_config_yaml_watchdog_port_matches_healthz_server_port():
+    """Regressietest (28-12-2026, gevonden bij reconciliatie met de parallelle
+    v0.4.0/v0.4.1-tak): config.yaml's 'watchdog:' URL wees naar poort 8099,
+    terwijl de /healthz-server in connect_to.py (main()) op 8080 luistert --
+    Supervisor's watchdog-check zou hierdoor nooit verbinding krijgen en de
+    add-on continu als 'unhealthy' herstarten. config.yaml en de main()-
+    broncode moeten dus altijd dezelfde poort gebruiken."""
+    config_path = pathlib.Path(__file__).parents[1] / "connect_to" / "config.yaml"
+    config_text = config_path.read_text()
+    m = re.search(r"^watchdog:\s*http://\[HOST\]:(\d+)/healthz\s*$", config_text, re.M)
+    assert m, "verwacht 'watchdog: http://[HOST]:<poort>/healthz' in config.yaml"
+    config_port = int(m.group(1))
+
+    source_text = ROOT.read_text()
+    m2 = re.search(r'ThreadingHTTPServer\(\("127\.0\.0\.1",\s*(\d+)\),\s*Handler\)', source_text)
+    assert m2, 'verwacht ThreadingHTTPServer(("127.0.0.1", <poort>), Handler) in connect_to.py'
+    server_port = int(m2.group(1))
+
+    assert config_port == server_port, (
+        f"config.yaml watchdog-poort ({config_port}) komt niet overeen met de "
+        f"/healthz-serverpoort in connect_to.py ({server_port})"
+    )
