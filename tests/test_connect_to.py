@@ -431,6 +431,80 @@ def test_heartbeat_defaults_to_hcdash_contract_for_old_state_without_the_field(m
     assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
 
 
+def test_heartbeat_keeps_configured_port_hcdash_contract(monkeypatch):
+    """28-12-2026: een acceptatieomgeving met een niet-standaardpoort (bv.
+    8188 i.p.v. 443) mag de heartbeat niet stilzwijgend naar de standaard-
+    poort van het schema sturen — dat zou de tunnel/WireGuard-poort wél
+    kloppend laten maar de heartbeat-API onbereikbaar maken."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    mod.heartbeat({"heartbeat_token": "TOK-ACC", "endpoint": "10.250.0.160",
+                   "port": 8188, "address": "10.78.1.2/32", "contract": "hcdash"})
+    assert captured["url"] == "https://10.250.0.160:8188/api/v1/heartbeat"
+
+
+def test_heartbeat_keeps_configured_port_api_v2_contract(monkeypatch):
+    """Zelfde fix, maar voor de api-v2-contractvorm van de heartbeat-URL."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    mod.heartbeat({"heartbeat_token": "TOK-ACC2", "endpoint": "10.250.0.160", "port": 8189,
+                   "address": "10.78.1.6/32", "customer_slug": "klant-acc", "contract": "api-v2"})
+    assert captured["url"] == "https://10.250.0.160:8189/api/v2/customers/klant-acc/heartbeat"
+
+
+def test_heartbeat_without_port_field_keeps_old_behaviour(monkeypatch):
+    """Een state.json van vóór deze fix heeft geen "port"-sleutel — moet
+    exact het oude gedrag houden (geen poort in de URL, standaardpoort van
+    het schema)."""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b"{}"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+
+    mod.heartbeat({"heartbeat_token": "TOK-OLD2", "endpoint": "gerard.connect-to.nl",
+                   "address": "10.77.1.6/32", "contract": "hcdash"})
+    assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
+
+
 def test_register_new_token_skips_for_api_v2_contract(monkeypatch):
     """Nog geen equivalent herstelmechanisme bij api-v2 — mag nooit
     hcdash's interne 10.77.0.1:8088-adres aanroepen voor zo'n klant."""

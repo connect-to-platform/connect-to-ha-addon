@@ -423,6 +423,18 @@ def heartbeat(state: dict) -> bool:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
     endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
+    # 28-12-2026: activate() bewaart het poortnummer van het server-endpoint
+    # apart in state["port"] (zie de state-opbouw hierboven) — nodig voor de
+    # WireGuard-peerconfig, die altijd expliciet host:port gebruikt. Deze
+    # heartbeat-URL gebruikte tot nu toe alleen `endpoint` (de host), dus
+    # een activatie tegen een niet-standaardpoort (bv. een acceptatie-
+    # omgeving achter een eigen poort i.p.v. 443/80) verloor de poort hier
+    # stilzwijgend en viel terug op de standaardpoort van het schema — de
+    # heartbeat ging dan naar de verkeerde poort terwijl de WireGuard-tunnel
+    # zelf wél de juiste poort gebruikte. Altijd expliciet poort opnemen als
+    # bekend; alleen ontbrekend bij een state.json van vóór deze fix.
+    port = state.get("port")
+    netloc = f"{endpoint}:{port}" if port else endpoint
     # Zelfde http(s)-keuze als bij activate() hierboven onthouden (zie de
     # toelichting bij "insecure" in de state-opbouw) — anders zou een
     # geslaagde onbeveiligde testactivatie bij elke heartbeat alsnog een
@@ -434,14 +446,14 @@ def heartbeat(state: dict) -> bool:
     # v0.4.4: valt dan terug op "hcdash", het oude, enige gedrag).
     if state.get("contract") == "api-v2":
         slug = state.get("customer_slug", "")
-        url = f"{scheme}://{endpoint}/api/v2/customers/{slug}/heartbeat"
+        url = f"{scheme}://{netloc}/api/v2/customers/{slug}/heartbeat"
         body = json.dumps({"heartbeat_token": token}, separators=(",", ":")).encode()
         headers = {
             "Content-Type": "application/json",
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
         }
     else:
-        url = f"{scheme}://{endpoint}/api/v1/heartbeat"
+        url = f"{scheme}://{netloc}/api/v1/heartbeat"
         body = json.dumps(
             {"tunnel_ip": state.get("address", "").split("/")[0],
              "addon_version": ADDON_VERSION},
