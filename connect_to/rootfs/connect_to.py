@@ -444,17 +444,25 @@ def heartbeat(state: dict) -> bool:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
     endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
-    # 28-12-2026: activate() bewaart het poortnummer van het server-endpoint
-    # apart in state["port"] (zie de state-opbouw hierboven) — nodig voor de
-    # WireGuard-peerconfig, die altijd expliciet host:port gebruikt. Deze
-    # heartbeat-URL gebruikte tot nu toe alleen `endpoint` (de host), dus
-    # een activatie tegen een niet-standaardpoort (bv. een acceptatie-
-    # omgeving achter een eigen poort i.p.v. 443/80) verloor de poort hier
-    # stilzwijgend en viel terug op de standaardpoort van het schema — de
-    # heartbeat ging dan naar de verkeerde poort terwijl de WireGuard-tunnel
-    # zelf wél de juiste poort gebruikte. Altijd expliciet poort opnemen als
-    # bekend; alleen ontbrekend bij een state.json van vóór deze fix.
-    port = state.get("port")
+    # 28-12-2026, gecorrigeerd (Gerards nachtopdracht — "verificatie van de
+    # heartbeat-fix zonder afhankelijkheid van de tijdelijke poort-80-
+    # oplossing" bracht dit aan het licht): state["port"] betekent NIET
+    # hetzelfde voor elk contract. Bij het "api-v2"-contract komt het uit
+    # een samengevoegde "host:port"-endpointstring die door die server
+    # bewust als HTTP(S)-contactadres bedoeld is — daar hoort het wél in
+    # de heartbeat-URL. Bij het "hcdash"-contract (VM160-acceptatie,
+    # productie) is het DEZELFDE waarde als hcdash's eigen HCDASH_WG_PORT
+    # (standaard 51820) — de WireGuard-UDP-poort voor de peerconfig, nooit
+    # een HTTP-poort. Een eerdere versie van deze fix (commit f3b6fff)
+    # voegde state["port"] voor BEIDE contracten toe aan de heartbeat-URL;
+    # voor "hcdash" gaf dat een kapotte URL als https://host:51820/... —
+    # een TCP/HTTPS-verbinding naar een UDP-WireGuard-poort, die altijd
+    # faalt. hcdash's eigen architectuur verwacht hier juist GEEN
+    # expliciete poort: Caddy front steeds de standaardpoorten (443 voor
+    # https, 80 voor de bewuste insecure_test_mode-uitzondering) — de
+    # kale hostnaam met het schema-standaardgedrag is hier correct, zoals
+    # vóór f3b6fff.
+    port = state.get("port") if state.get("contract") == "api-v2" else None
     netloc = f"{endpoint}:{port}" if port else endpoint
     # Zelfde http(s)-keuze als bij activate() hierboven onthouden (zie de
     # toelichting bij "insecure" in de state-opbouw) — anders zou een

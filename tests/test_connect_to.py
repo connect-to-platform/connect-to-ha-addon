@@ -453,11 +453,15 @@ def test_heartbeat_defaults_to_hcdash_contract_for_old_state_without_the_field(m
     assert captured["url"] == "https://gerard.connect-to.nl/api/v1/heartbeat"
 
 
-def test_heartbeat_keeps_configured_port_hcdash_contract(monkeypatch):
-    """28-12-2026: een acceptatieomgeving met een niet-standaardpoort (bv.
-    8188 i.p.v. 443) mag de heartbeat niet stilzwijgend naar de standaard-
-    poort van het schema sturen — dat zou de tunnel/WireGuard-poort wél
-    kloppend laten maar de heartbeat-API onbereikbaar maken."""
+def test_heartbeat_ignores_wg_port_for_hcdash_contract(monkeypatch):
+    """28-12-2026, gecorrigeerd: bij het "hcdash"-contract is state["port"]
+    hcdash's eigen HCDASH_WG_PORT (de WireGuard-UDP-poort voor de
+    peerconfig, standaard 51820) — géén HTTP-poort. Een eerdere versie van
+    deze fix (f3b6fff) voegde dat getal toch aan de heartbeat-URL toe,
+    wat een kapotte https://host:51820/... zou opleveren (een TCP/HTTPS-
+    verbinding naar een UDP-poort, altijd mislukt). hcdash front altijd
+    standaardpoorten via Caddy (443/80) — hier hoort dus GEEN expliciete
+    poort in de URL te staan, ongeacht wat state["port"] toevallig bevat."""
     captured = {}
 
     class _Resp:
@@ -475,8 +479,8 @@ def test_heartbeat_keeps_configured_port_hcdash_contract(monkeypatch):
     monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
 
     mod.heartbeat({"heartbeat_token": "TOK-ACC", "endpoint": "10.250.0.160",
-                   "port": 8188, "address": "10.78.1.2/32", "contract": "hcdash"})
-    assert captured["url"] == "https://10.250.0.160:8188/api/v1/heartbeat"
+                   "port": 51820, "address": "10.78.1.2/32", "contract": "hcdash"})
+    assert captured["url"] == "https://10.250.0.160/api/v1/heartbeat"
 
 
 def test_heartbeat_keeps_configured_port_api_v2_contract(monkeypatch):
