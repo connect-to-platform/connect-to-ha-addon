@@ -40,7 +40,11 @@ schema:
   # Alleen voor Hermes' geïsoleerde acceptatietests — NOOIT gebruiken in
   # een commerciële installatie. Zie connect_to.py::resolve_platform_endpoint:
   # een platform_endpoint die met http:// begint wordt zonder deze TWEE
-  # velden altijd automatisch teruggezet naar https, wat er ook staat.
+  # velden EN de container-omgevingsvariabele CT_ALLOW_INSECURE_TEST=1
+  # (niet via deze UI instelbaar, alleen in een apart gebouwde testimage)
+  # altijd automatisch teruggezet naar https, wat er ook staat — deze
+  # twee velden zijn namelijk gewoon zichtbaar/instelbaar voor elke
+  # installateur, Home Assistant kent geen manier om ze te verbergen.
   insecure_test_mode: "bool?"
   insecure_test_token: "str?"
 

@@ -194,20 +194,41 @@ def resolve_platform_endpoint(opts: dict) -> str:
     in plaats van een hostnaam zou anders zijn activatiecode in platte
     tekst versturen. Daarom wordt een http://-endpoint hier altijd
     teruggezet naar een kale hostnaam (→ activate() valt dan terug op zijn
-    eigen, altijd-https-standaardgedrag) TENZIJ BEIDE aparte, bewust
-    verborgen (alleen via schema, niet in de standaard-UI) velden gezet
-    zijn: insecure_test_mode=true ÉN een niet-lege insecure_test_token.
-    Die token wordt nergens tegen gevalideerd — het doel is uitsluitend
-    twee aparte, bewuste handelingen vereisen, geen echte authenticatie."""
+    eigen, altijd-https-standaardgedrag) TENZIJ ALLE DRIE gezet zijn:
+    insecure_test_mode=true, een niet-lege insecure_test_token, ÉN de
+    container-omgevingsvariabele CT_ALLOW_INSECURE_TEST=1.
+
+    28-12-2026 (Gerards nachtopdracht, "controleer dat insecure_test_mode
+    in productie onmogelijk actief kan zijn"): de eerdere code-opmerking
+    beweerde dat `insecure_test_mode`/`insecure_test_token` "bewust
+    verborgen, alleen via schema, niet in de standaard-UI" waren. Dat
+    klopt niet — Home Assistant kent geen mechanisme om losse optionele
+    schemavelden te verbergen in de Configuratie-tab; beide velden zijn
+    gewoon zichtbaar/instelbaar voor iedere installateur, ook een echte
+    klant. De tweevoudige vlag bood dus wel een bewuste-handeling-
+    drempel, maar geen harde onmogelijkheid in productie. Derde vereiste
+    toegevoegd: CT_ALLOW_INSECURE_TEST=1 als OMGEVINGSVARIABELE van de
+    container zelf — dat is NIET instelbaar via de Supervisor-UI/
+    `options`/`schema` (alleen via een eigen, apart gebouwde image of
+    expliciete `environment:`-sectie in config.yaml, dus uitsluitend
+    door wie de image zelf bouwt/draait, nooit door een klant die de
+    publieke add-on installeert). Token wordt nergens tegen
+    gevalideerd — het doel is uitsluitend bewuste, aparte handelingen
+    vereisen, geen echte authenticatie."""
     endpoint = str(opts.get("platform_endpoint") or "").strip() or PLATFORM_ENDPOINT_DEFAULT
     if endpoint.startswith("http://"):
-        authorized = bool(opts.get("insecure_test_mode")) and bool(str(opts.get("insecure_test_token") or "").strip())
+        authorized = (
+            bool(opts.get("insecure_test_mode"))
+            and bool(str(opts.get("insecure_test_token") or "").strip())
+            and os.environ.get("CT_ALLOW_INSECURE_TEST") == "1"
+        )
         if not authorized:
             log(
                 "WAARSCHUWING: platform_endpoint begint met http://, maar "
-                "insecure_test_mode+insecure_test_token zijn niet allebei "
-                "gezet — onbeveiligde verbindingen worden nooit impliciet "
-                "toegestaan. Val terug op https voor dezelfde hostnaam."
+                "insecure_test_mode+insecure_test_token+CT_ALLOW_INSECURE_TEST "
+                "zijn niet alle drie gezet — onbeveiligde verbindingen worden "
+                "nooit impliciet toegestaan. Val terug op https voor dezelfde "
+                "hostnaam."
             )
             endpoint = endpoint[len("http://"):]
         else:

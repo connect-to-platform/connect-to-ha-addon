@@ -181,19 +181,41 @@ def test_resolve_platform_endpoint_uses_configured_value_when_set():
     assert mod.resolve_platform_endpoint({"platform_endpoint": "  api.connect-to.nl  "}) == "api.connect-to.nl"
 
 
-def test_resolve_platform_endpoint_never_honors_plain_http_without_both_test_flags():
+def test_resolve_platform_endpoint_never_honors_plain_http_without_both_test_flags(monkeypatch):
     """VEILIGHEIDSGRENS (27-12-2026): een commerciële klant die per ongeluk
     'http://...' invult, mag nooit zijn activatiecode in platte tekst
     versturen — zonder insecure_test_mode+insecure_test_token wordt dit
     altijd teruggezet naar de kale hostnaam (activate() valt dan terug op
-    https)."""
+    https). CT_ALLOW_INSECURE_TEST hier ook gezet, om specifiek alleen de
+    twee OPTIONS-vlaggen te testen (de env-var-eis heeft zijn eigen test
+    hieronder)."""
+    monkeypatch.setenv("CT_ALLOW_INSECURE_TEST", "1")
     assert mod.resolve_platform_endpoint({"platform_endpoint": "http://evil.example.com"}) == "evil.example.com"
     assert mod.resolve_platform_endpoint({"platform_endpoint": "http://127.0.0.1:9000", "insecure_test_mode": True}) == "127.0.0.1:9000"
     assert mod.resolve_platform_endpoint({"platform_endpoint": "http://127.0.0.1:9000", "insecure_test_token": "abc"}) == "127.0.0.1:9000"
     assert mod.resolve_platform_endpoint({"platform_endpoint": "http://127.0.0.1:9000", "insecure_test_mode": True, "insecure_test_token": ""}) == "127.0.0.1:9000"
 
 
-def test_resolve_platform_endpoint_honors_plain_http_only_with_both_test_flags_set():
+def test_resolve_platform_endpoint_never_honors_plain_http_without_the_env_var(monkeypatch):
+    """28-12-2026 (Gerards nachtopdracht): Home Assistant kan losse
+    optionele schemavelden niet voor een klant verbergen in de
+    Configuratie-tab — insecure_test_mode/insecure_test_token zijn dus
+    gewoon zichtbaar/instelbaar voor iedere installateur. De derde eis
+    (CT_ALLOW_INSECURE_TEST=1 als container-omgevingsvariabele) is het
+    enige deel dat een klant via de Supervisor-UI structureel niet kan
+    zetten. Zonder deze env-var moet http:// altijd worden geweigerd,
+    ook als BEIDE options-vlaggen correct gezet zijn."""
+    monkeypatch.delenv("CT_ALLOW_INSECURE_TEST", raising=False)
+    result = mod.resolve_platform_endpoint({
+        "platform_endpoint": "http://127.0.0.1:9000",
+        "insecure_test_mode": True,
+        "insecure_test_token": "hermes-isolated-test-2026",
+    })
+    assert result == "127.0.0.1:9000"
+
+
+def test_resolve_platform_endpoint_honors_plain_http_only_with_all_three_flags_set(monkeypatch):
+    monkeypatch.setenv("CT_ALLOW_INSECURE_TEST", "1")
     result = mod.resolve_platform_endpoint({
         "platform_endpoint": "http://127.0.0.1:9000",
         "insecure_test_mode": True,
