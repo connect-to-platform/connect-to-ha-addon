@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.4.0"
+version: "0.4.7"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
@@ -28,8 +28,20 @@ watchdog: http://[HOST]:8080/healthz
 
 options:
   activation_code: ""
+  # Optioneel, normaal gesproken leeg laten (zie connect_to.py:
+  # PLATFORM_ENDPOINT_DEFAULT voor de achtergrond) — alleen invullen als
+  # het platform expliciet een ander activatie-adres opgeeft dan de
+  # ingebouwde standaard.
+  platform_endpoint: ""
 
 schema:
   activation_code: str
+  platform_endpoint: "str?"
+  # Alleen voor Hermes' geïsoleerde acceptatietests — NOOIT gebruiken in
+  # een commerciële installatie. Zie connect_to.py::resolve_platform_endpoint:
+  # een platform_endpoint die met http:// begint wordt zonder deze TWEE
+  # velden altijd automatisch teruggezet naar https, wat er ook staat.
+  insecure_test_mode: "bool?"
+  insecure_test_token: "str?"
 
 homeassistant: "2022.1.0"

@@ -35,11 +35,34 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.0"
-# TODO: vervang door api.connect-to.nl zodra dat platform-endpoint live is.
-# gerard.connect-to.nl is het persoonlijke klantadres van de eerste testklant,
-# geen geschikt algemeen platformendpoint voor productie.
-PLATFORM_ENDPOINT = "gerard.connect-to.nl"
+ADDON_VERSION     = "0.4.7"
+# Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
+# bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
+# constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
+# een algemeen platformendpoint. Een nieuwe klant die dezelfde add-on
+# installeert zou daardoor ALTIJD tegen Gerards eigen adres proberen te
+# activeren, wat alleen kan werken als dat adres toevallig ook een voor
+# hem geldige activatiecode herkent — dat is nooit het geval.
+#
+# Eerste fix (27-12-2026, zonder zelf te gokken welke productiehost/
+# -contract correct is): instelbaar gemaakt via de add-on-configuratie
+# (`platform_endpoint`, optioneel) i.p.v. de standaardwaarde zelf meteen
+# te wijzigen.
+#
+# 28-12-2026: Gerard heeft de openstaande vraag zelf beantwoord ("gebruik
+# api.connect-to.nl als standaard productie-activatieserver", CONN-0018) —
+# de standaardwaarde hieronder is nu bijgewerkt. Achterwaartse compatibiliteit
+# geverifieerd (zie tests/test_connect_to.py::
+# test_existing_installation_heartbeat_unaffected_by_default_endpoint_change):
+# heartbeat()/reconnect lezen altijd het al in state.json opgeslagen
+# `endpoint` (vastgelegd bij activate(), zie resolve_platform_endpoint()
+# wordt alleen bij een NIEUWE activatie aangeroepen) — een bestaande
+# installatie (zoals Gerards eigen, nooit expliciet `platform_endpoint`
+# ingevuld) blijft dus gewoon zijn eigen, al bestaande endpoint gebruiken
+# en merkt niets van deze wijziging. Reikwijdte vóór publicatie van déze
+# nieuwe standaardwaarde zelf niet vanaf dit (interne, geen publieke
+# netwerktoegang) ontwikkelsysteem bevestigd — zie CONN-0018-update.
+PLATFORM_ENDPOINT_DEFAULT = "api.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
 CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
 
@@ -51,7 +74,7 @@ HA_INTERNAL_PORT  = 8123
 # Watchdog-timing
 # Eerste handshake mag HANDSHAKE_GRACE_S seconden duren (NAT setup, roaming).
 # Daarna is 180s de maximale toegestane leeftijd.
-HANDSHAKE_GRACE_S = 90
+HANDSHAKE_GRACE_S = 30
 HANDSHAKE_MAX_AGE = 180
 
 # Timeout voor elk wg/ip-subprocesaanroep. Zonder dit kan de hele monitor-lus
@@ -60,12 +83,28 @@ HANDSHAKE_MAX_AGE = 180
 # er niets aan de hand is.
 SUBPROCESS_TIMEOUT_S = 5
 
-# Begrensde backoff met jitter: voorkomt oneindige snelle retries en
-# voorkomt dat veel klanten na bijvoorbeeld een serverherstart allemaal
-# exact gelijktijdig opnieuw proberen.
-BACKOFF_BASE_S   = 10
-BACKOFF_MAX_S    = 90
-BACKOFF_JITTER   = 0.2  # tot 20% extra, willekeurig
+# Reconnect-strategie:
+# - NAT-wijziging: directe herverbinding (0s wachten)
+# - Overige fouten: max 3 retries met 15s, daarna 60s pauze, dan opnieuw
+# Dit voorkomt zowel te agressieve reconnects als te lange onderbrekingen.
+BACKOFF_RETRY_S  = 15   # wachttijd per retry (1–3)
+BACKOFF_PAUSE_S  = 60   # pauze na BACKOFF_CYCLE mislukte pogingen
+BACKOFF_CYCLE    = 3    # aantal retries vóór de langere pauze
+BACKOFF_JITTER_FRACTION = 0.2  # ±20%
+
+# Nacht-sprint-audit 26-12-2026 (sectie 7, "backoff/jitter"): zonder jitter
+# retryt elke klant die door dezelfde gedeelde storing getroffen wordt
+# (serverherstart, WireGuard-server-outage) in exact dezelfde seconde
+# opnieuw — bij honderden/duizenden klanten een "thundering herd" op het
+# moment dat de server net weer bereikbaar is. Jitter decorreleert dat
+# zonder de bedoelde 15s/60s-ritmiek structureel te veranderen.
+
+
+def _with_jitter(seconds: float) -> float:
+    if seconds <= 0:
+        return seconds
+    spread = seconds * BACKOFF_JITTER_FRACTION
+    return seconds + random.uniform(-spread, spread)
 
 # Hoeveel opeenvolgende volledige cycli zónder ooit een handshake te zien
 # voordat we concluderen dat dit waarschijnlijk geen tijdelijk probleem is,
@@ -143,6 +182,39 @@ def get_activation_code(opts: dict) -> str | None:
     return code
 
 
+def resolve_platform_endpoint(opts: dict) -> str:
+    """Leeg/ontbrekend `platform_endpoint` → PLATFORM_ENDPOINT_DEFAULT (zie
+    daar voor de achtergrond); een ingevulde waarde wint altijd.
+
+    VEILIGHEIDSGRENS (27-12-2026, zie docs/HERMES_INTEGRATION_FINDINGS.md):
+    activate()/heartbeat() ondersteunen sinds vandaag ook een expliciete
+    http://-URL, puur om Hermes' geïsoleerde acceptatietest zonder DNS/TLS
+    mogelijk te maken. Dat mag NOOIT onbedoeld in een echte, commerciële
+    installatie terechtkomen — een klant die per ongeluk "http://..." typt
+    in plaats van een hostnaam zou anders zijn activatiecode in platte
+    tekst versturen. Daarom wordt een http://-endpoint hier altijd
+    teruggezet naar een kale hostnaam (→ activate() valt dan terug op zijn
+    eigen, altijd-https-standaardgedrag) TENZIJ BEIDE aparte, bewust
+    verborgen (alleen via schema, niet in de standaard-UI) velden gezet
+    zijn: insecure_test_mode=true ÉN een niet-lege insecure_test_token.
+    Die token wordt nergens tegen gevalideerd — het doel is uitsluitend
+    twee aparte, bewuste handelingen vereisen, geen echte authenticatie."""
+    endpoint = str(opts.get("platform_endpoint") or "").strip() or PLATFORM_ENDPOINT_DEFAULT
+    if endpoint.startswith("http://"):
+        authorized = bool(opts.get("insecure_test_mode")) and bool(str(opts.get("insecure_test_token") or "").strip())
+        if not authorized:
+            log(
+                "WAARSCHUWING: platform_endpoint begint met http://, maar "
+                "insecure_test_mode+insecure_test_token zijn niet allebei "
+                "gezet — onbeveiligde verbindingen worden nooit impliciet "
+                "toegestaan. Val terug op https voor dezelfde hostnaam."
+            )
+            endpoint = endpoint[len("http://"):]
+        else:
+            log("insecure_test_mode actief — platform_endpoint gebruikt http:// zonder TLS (uitsluitend voor geïsoleerde acceptatietests)")
+    return endpoint
+
+
 def supervisor_event(state: str, detail: str) -> None:
     try:
         with open("/run/supervisor_events", "w", encoding="utf-8") as f:
@@ -153,27 +225,54 @@ def supervisor_event(state: str, detail: str) -> None:
 
 # ── activatie ─────────────────────────────────────────────────────────────────
 
-def activate(code: str) -> dict:
+def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
     """Eenmalige activatie via platform-API.
     Genereert WireGuard-sleutelpaar lokaal, registreert publieke sleutel bij server.
     Bewaart alle verbindingsparameters persistent in /data/state.json.
     """
-    endpoint = PLATFORM_ENDPOINT
-    url = f"https://{endpoint}/api/v1/activate"
+    # platform_endpoint mag ook een volledige URL zijn (http:// of https://)
+    # voor acceptance-tests zonder DNS-wijzigingen of interne certificaten.
+    if endpoint.startswith(("http://", "https://")):
+        base = endpoint.rstrip("/")
+        url = f"{base}/api/v1/activate"
+        _host = endpoint.split("//", 1)[1].split("/")[0].split(":")[0]
+        ctx_insecure = endpoint.startswith("http://")
+    else:
+        base = f"https://{endpoint}"
+        url = f"{base}/api/v1/activate"
+        _host = endpoint
+        ctx_insecure = False
 
-    log(f"activatie: DNS-lookup voor {endpoint}…")
+    log(f"activatie: DNS-lookup voor {_host}…")
     try:
-        ip = socket.getaddrinfo(endpoint, 443, type=socket.SOCK_STREAM)[0][4][0]
-        log(f"activatie: {endpoint} → {ip}")
+        _port = 80 if ctx_insecure else 443
+        ip = socket.getaddrinfo(_host, _port, type=socket.SOCK_STREAM)[0][4][0]
+        log(f"activatie: {_host} → {ip}")
     except socket.gaierror as exc:
-        raise RuntimeError(f"DNS mislukt voor {endpoint}: {exc}") from exc
+        raise RuntimeError(f"DNS mislukt voor {_host}: {exc}") from exc
 
     log("activatie: WireGuard-sleutelpaar lokaal aanmaken…")
     private = subprocess.check_output(["wg", "genkey"], text=True).strip()
     public  = subprocess.check_output(["wg", "pubkey"], input=private, text=True).strip()
 
     log(f"activatie: verbinding met {url}…")
-    body = json.dumps({"code": code, "wg_public": public}, separators=(",", ":")).encode()
+    # Bevinding 27-12-2026 (docs/HERMES_INTEGRATION_FINDINGS.md §7/§8):
+    # dit platform kent nu twee activatiecontracten — hcdash's eigen
+    # {code, wg_public} en api-v2's {activation_code, public_key} — zonder
+    # vooraf te weten welke server dit verzoek daadwerkelijk ontvangt
+    # (bepaald door `endpoint`, niet door deze code). Beide veldnamen in
+    # hetzelfde verzoek sturen: een server die het ene paar niet kent,
+    # negeert onbekende JSON-velden (standaardgedrag van zowel hcdash als
+    # FastAPI/Pydantic hier, geverifieerd voor api-v2 in app/routers/
+    # customers.py::ActivateRequest — geen `extra="forbid"`). `ha_url`
+    # bewust NIET meegestuurd: geverifieerd dat app/services/activation.py
+    # ::activate_customer() dat veld ontvangt maar nergens gebruikt — de
+    # HA-poort wordt al server-zijdig vastgelegd bij het aanmaken van de
+    # klant (hcdash_client.create_customer(slug, ha_port=8123)).
+    body = json.dumps({
+        "code": code, "wg_public": public,
+        "activation_code": code, "public_key": public,
+    }, separators=(",", ":")).encode()
     req = urllib.request.Request(
         url, data=body, method="POST",
         headers={
@@ -181,7 +280,7 @@ def activate(code: str) -> dict:
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
         },
     )
-    ctx = ssl.create_default_context()
+    ctx = None if ctx_insecure else ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
             data = json.load(resp)
@@ -192,23 +291,57 @@ def activate(code: str) -> dict:
         log_net_error("activatie", exc)
         raise RuntimeError(f"verbindingsfout: {exc.reason}") from exc
 
-    required = {"tunnel_ip", "server_public", "endpoint", "port"}
-    missing = required - set(data)
-    if missing:
-        raise RuntimeError(f"server-antwoord mist velden: {missing}")
+    # Twee bekende, reële responsvormen (zie de toelichting bij de
+    # requestopbouw hierboven) — hcdash's `server_public`+losse `port`, of
+    # api-v2's `server_public_key`+samengevoegde "host:port"-`endpoint`.
+    # Op de aanwezigheid van `server_public_key` onderscheiden, niet op
+    # welk `endpoint` is aangeroepen: dat zegt niets over wélke server
+    # feitelijk antwoordt (bv. een reverse proxy/toekomstige migratie).
+    if "server_public_key" in data:
+        required = {"tunnel_ip", "server_public_key", "endpoint"}
+        missing = required - set(data)
+        if missing:
+            raise RuntimeError(f"server-antwoord (api-v2-vorm) mist velden: {missing}")
+        host, sep, port_txt = str(data["endpoint"]).rpartition(":")
+        if not sep or not port_txt.isdigit():
+            raise RuntimeError(f"onverwacht endpoint-formaat van server: {data['endpoint']!r}")
+        server_public, endpoint_host, endpoint_port = data["server_public_key"], host, int(port_txt)
+        customer_slug = data.get("slug", "")
+        contract = "api-v2"
+    else:
+        required = {"tunnel_ip", "server_public", "endpoint", "port"}
+        missing = required - set(data)
+        if missing:
+            raise RuntimeError(f"server-antwoord mist velden: {missing}")
+        server_public, endpoint_host, endpoint_port = data["server_public"], data["endpoint"], int(data["port"])
+        customer_slug = data.get("customer_slug", "")
+        contract = "hcdash"
 
     state = {
         "private_key":       private,
         "public_key":        public,
-        "server_public_key": data["server_public"],
+        "server_public_key": server_public,
         "address":           data["tunnel_ip"],
         "allowed_ips":       data.get("allowed_ips", ["10.77.0.1/32"]),
-        "endpoint":          data["endpoint"],
-        "port":              int(data["port"]),
+        "endpoint":          endpoint_host,
+        "port":              endpoint_port,
         "keepalive":         int(data.get("keepalive", KEEPALIVE_DEFAULT)),
         "ha_url":            data.get("ha_url", ""),
-        "customer_slug":     data.get("customer_slug", ""),
+        "customer_slug":     customer_slug,
         "heartbeat_token":   data.get("heartbeat_token", ""),
+        # Welk contract tijdens activatie is herkend (zie hierboven) — nodig
+        # zodat heartbeat() hieronder weet welke server-URL/-body-vorm te
+        # gebruiken. Oude state.json-bestanden (vóór deze wijziging, v0.4.4-)
+        # hebben dit veld niet: heartbeat() valt dan terug op "hcdash",
+        # exact het gedrag van vóór deze fix.
+        "contract":          contract,
+        # Onthoud het http(s)-onderscheid van hierboven zodat heartbeat()
+        # hieronder dezelfde keuze maakt — anders zou een geslaagde
+        # onbeveiligde testactivatie alsnog bij elke heartbeat stuklopen op
+        # een https-verzoek naar een server die alleen http aanbiedt. Oude
+        # state.json-bestanden hebben dit veld niet: valt dan terug op
+        # https, exact het gedrag van vóór deze fix.
+        "insecure":          ctx_insecure,
         "activated_at":      int(time.time()),
     }
     save_json(STATE, state)
@@ -231,8 +364,20 @@ def register_new_token(state: dict) -> str | None:
     overigens géén bewijs van private-key-bezit zijn).
 
     Retourneert het plain token bij succes, anders None.
+
+    BEKENDE BEPERKING (27-12-2026, zie docs/HERMES_INTEGRATION_FINDINGS.md
+    §7/§8): dit roept altijd hcdash's eigen interne adres aan
+    (10.77.0.1:8088), ongeacht `state["contract"]` — er bestaat nog geen
+    equivalent herstelmechanisme bij api-v2. Voor een api-v2-klant die dit
+    nodig heeft (zeldzaam: alleen als heartbeat_token ná een succesvolle
+    activatie alsnog ontbreekt/corrupt raakt) faalt dit dus altijd — bewust
+    niet zelf een nieuw, ongetest api-v2-endpoint hiervoor verzonnen.
     """
     import secrets as _sec
+
+    if state.get("contract") == "api-v2":
+        log("token-herstel overgeslagen: nog geen equivalent mechanisme bij api-v2 (zie connect_to.py::register_new_token)")
+        return None
 
     tunnel_ip = state.get("address", "").split("/")[0]
     if not tunnel_ip:
@@ -277,23 +422,39 @@ def heartbeat(state: dict) -> bool:
     if not token:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
-    endpoint = state.get("endpoint", PLATFORM_ENDPOINT)
-    url = f"https://{endpoint}/api/v1/heartbeat"
-    body = json.dumps(
-        {"tunnel_ip": state.get("address", "").split("/")[0],
-         "addon_version": ADDON_VERSION},
-        separators=(",", ":"),
-    ).encode()
-    req = urllib.request.Request(
-        url, data=body, method="POST",
-        headers={
+    endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
+    # Zelfde http(s)-keuze als bij activate() hierboven onthouden (zie de
+    # toelichting bij "insecure" in de state-opbouw) — anders zou een
+    # geslaagde onbeveiligde testactivatie bij elke heartbeat alsnog een
+    # https-verzoek sturen naar een server die alleen http aanbiedt.
+    scheme = "http" if state.get("insecure") else "https"
+    ctx = None if state.get("insecure") else ssl.create_default_context()
+    # Zelfde onderscheid als in activate() hierboven — welk contract bij
+    # deze activatie is herkend (ontbrekend bij een state.json van vóór
+    # v0.4.4: valt dan terug op "hcdash", het oude, enige gedrag).
+    if state.get("contract") == "api-v2":
+        slug = state.get("customer_slug", "")
+        url = f"{scheme}://{endpoint}/api/v2/customers/{slug}/heartbeat"
+        body = json.dumps({"heartbeat_token": token}, separators=(",", ":")).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
+        }
+    else:
+        url = f"{scheme}://{endpoint}/api/v1/heartbeat"
+        body = json.dumps(
+            {"tunnel_ip": state.get("address", "").split("/")[0],
+             "addon_version": ADDON_VERSION},
+            separators=(",", ":"),
+        ).encode()
+        headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
-        },
-    )
+        }
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
             resp.read()
         log("heartbeat OK")
         return True
@@ -527,6 +688,16 @@ def wg_up(state: dict) -> None:
         _run(["ip", "route", "replace", cidr, "dev", "wg0"])
 
     log(f"WireGuard interface actief — adres {if_addr}, peer {state['endpoint']}:{port}")
+    # Log de lokale UDP-poort (NAT-binding) direct na interface-activatie.
+    try:
+        _lp = subprocess.run(
+            ["wg", "show", "wg0", "listen-port"],
+            capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_S,
+        )
+        listen_port = _lp.stdout.strip() or "onbekend"
+        log(f"WireGuard NAT-binding — lokale UDP-poort: {listen_port}, endpoint: {state['endpoint']}:{port}")
+    except Exception as _exc:
+        log(f"WireGuard NAT-binding — listen-port opvragen mislukt: {_exc}")
 
     # Start TCP-proxy: tunnel-IP:8123 → homeassistant:8123
     # Maakt host_network overbodig; werkt ongeacht HA OS-firewall op de host.
@@ -575,7 +746,7 @@ def check_platform_tcp(host: str, timeout: float = PLATFORM_TCP_CHECK_TIMEOUT_S)
         return False
 
 
-def diagnose(state: dict, *, ever_handshake_this_cycle: bool,
+def diagnose(state: dict, *, had_connection: bool, ever_handshake_this_cycle: bool,
              consecutive_full_failures: int) -> tuple[str, str]:
     """Bepaal een begrijpelijke status + diagnose na een mislukte cyclus.
 
@@ -589,7 +760,7 @@ def diagnose(state: dict, *, ever_handshake_this_cycle: bool,
       van stilzwijgend te blijven "herstellen".
     - automatisch_herstellen: normale, verwachte tussentoestand.
     """
-    host = state.get("endpoint") or PLATFORM_ENDPOINT
+    host = state.get("endpoint") or PLATFORM_ENDPOINT_DEFAULT
 
     if not check_dns(host):
         return (
@@ -602,6 +773,15 @@ def diagnose(state: dict, *, ever_handshake_this_cycle: bool,
             "server_onbereikbaar",
             f"{host} is niet bereikbaar via HTTPS — mogelijk een storing bij Connect-To. "
             f"Automatisch herstel blijft actief proberen.",
+        )
+
+    # NAT-wijziging: had eerder een werkende verbinding + platform bereikbaar →
+    # waarschijnlijk een NAT/IP-adreswijziging (bijv. DHCP-herstart bij provider).
+    # Directe herverbinding; geen wachttijd.
+    if had_connection and ever_handshake_this_cycle:
+        return (
+            "nat_wijziging",
+            "NAT-wijziging gedetecteerd — WireGuard-endpoint bijwerken en direct herverbinden.",
         )
 
     if not ever_handshake_this_cycle and consecutive_full_failures >= MANUAL_ACTION_CYCLES:
@@ -620,10 +800,13 @@ def diagnose(state: dict, *, ever_handshake_this_cycle: bool,
 
 def monitor() -> None:
     log(f"Connect-To add-on v{ADDON_VERSION} gestart")
-    log(f"platform: {PLATFORM_ENDPOINT}")
 
-    # Lees configuratie — enige vereiste instelling: activation_code
+    # Lees configuratie — verplicht: activation_code. Optioneel:
+    # platform_endpoint (zie PLATFORM_ENDPOINT_DEFAULT hierboven voor de
+    # reden) — leeg/ontbrekend = ongewijzigd gedrag t.o.v. voorheen.
     opts = load_json(CONFIG, {})
+    platform_endpoint = resolve_platform_endpoint(opts)
+    log(f"platform: {platform_endpoint}")
     try:
         code = get_activation_code(opts)
     except ValueError as exc:
@@ -658,14 +841,14 @@ def monitor() -> None:
             attempt += 1
             log(f"activatiepoging {attempt}…")
             try:
-                state = activate(code)
+                state = activate(code, platform_endpoint)
                 break
             except Exception as exc:
                 log(f"activatie mislukt (poging {attempt}): {exc}")
                 set_status("error", f"activatie mislukt: {exc}")
                 supervisor_event("error", "activatie mislukt")
-                wait = min(300, 10 * attempt)
-                log(f"volgende poging over {wait}s")
+                wait = _with_jitter(min(300, 10 * attempt))
+                log(f"volgende poging over {wait:.0f}s")
                 time.sleep(wait)
     else:
         # Bestaande activatie hergebruiken — geen nieuwe code nodig
@@ -719,7 +902,10 @@ def monitor() -> None:
                 if age is not None:
                     # Handshake gezien — grace-periode voorbij
                     if not first_hs:
-                        log(f"Eerste WireGuard-handshake na {elapsed:.0f}s ✓")
+                        if attempts > 1:
+                            log(f"Herverbinding geslaagd na {elapsed:.0f}s ✓ (poging {attempts})")
+                        else:
+                            log(f"Eerste WireGuard-handshake na {elapsed:.0f}s ✓")
                         first_hs = True
                         consecutive_full_failures = 0
                         set_status(
@@ -783,6 +969,7 @@ def monitor() -> None:
 
             new_state, detail = diagnose(
                 state,
+                had_connection=first_hs,
                 ever_handshake_this_cycle=first_hs,
                 consecutive_full_failures=consecutive_full_failures,
             )
@@ -792,14 +979,22 @@ def monitor() -> None:
             if new_state == "automatisch_herstellen" and first_hs:
                 new_state = "tijdelijk_offline"
 
-            backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * (1.6 ** min(attempts, 8)))
-            backoff += random.uniform(0, backoff * BACKOFF_JITTER)
-            log(f"tunnelfout: {exc} — {detail} — herstelactie over {backoff:.0f}s")
+            if new_state == "nat_wijziging":
+                backoff = 0
+                log(f"NAT-wijziging gedetecteerd — directe herverbinding (geen wachttijd)")
+            else:
+                cycle_pos = (attempts - 1) % (BACKOFF_CYCLE + 1)
+                if cycle_pos < BACKOFF_CYCLE:
+                    backoff = _with_jitter(BACKOFF_RETRY_S)
+                else:
+                    backoff = _with_jitter(BACKOFF_PAUSE_S)
+                log(f"tunnelfout: {exc} — {detail} — herstelactie over {backoff:.0f}s")
             set_status(new_state, detail, attempts=attempts)
             supervisor_event(new_state, detail)
             with LOCK:
                 STATUS["last_tick"] = int(time.time())
-            time.sleep(backoff)
+            if backoff > 0:
+                time.sleep(backoff)
             attempts = min(attempts, 12)
 
 
