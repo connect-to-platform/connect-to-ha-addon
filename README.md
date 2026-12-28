@@ -11,7 +11,9 @@ Tailscale of Nabu Casa.
 ## Installatie
 1. Voeg deze repository toe in **Instellingen → Apps en add-ons → Repositories**.
 2. Installeer **Connect-To**.
-3. Vul `endpoint`, `server_public_key` en de eenmalige `activation_code` in.
+3. Vul uw eenmalige `activation_code` in — verder niets, de add-on regelt
+   de rest (endpoint en server-sleutel komen automatisch uit het
+   activatieantwoord; `platform_endpoint` laat u normaal leeg).
 4. Start de add-on. De activatiecode wordt één keer gebruikt; de eigen
    privésleutel blijft uitsluitend in `/data` van de add-on.
 
