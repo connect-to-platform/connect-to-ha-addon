@@ -329,6 +329,21 @@ def test_activate_parses_hcdash_style_response(monkeypatch, tmp_path):
     assert state["address"] == "10.77.1.6"
 
 
+def test_activate_strips_port_from_hcdash_endpoint_if_server_misconfigured(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.77.1.6", "server_public": "SRVPUBHC",
+        "endpoint": "10.250.0.160:8188", "port": 51820,
+        "customer_slug": "gerard",
+    })
+
+    state = mod.activate("ABCDEFGH234567AB", endpoint="gerard.connect-to.nl")
+
+    assert state["endpoint"] == "10.250.0.160"
+    assert state["port"] == 51820
+    assert mod.check_dns(state["endpoint"]) in (True, False)  # geen crash op "host:poort"
+
+
 def test_activate_parses_api_v2_style_response(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
     _patch_activate_plumbing(monkeypatch, {

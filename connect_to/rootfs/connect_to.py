@@ -334,7 +334,18 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
         missing = required - set(data)
         if missing:
             raise RuntimeError(f"server-antwoord mist velden: {missing}")
-        server_public, endpoint_host, endpoint_port = data["server_public"], data["endpoint"], int(data["port"])
+        server_public, endpoint_port = data["server_public"], int(data["port"])
+        endpoint_host = str(data["endpoint"])
+        if ":" in endpoint_host:
+            # Dit veld hoort een kale hostnaam te zijn (de poort komt apart
+            # via `port` hierboven) — maar als de server hem toch met een
+            # ingebakken poort stuurt (bv. een verkeerd ingestelde
+            # HCDASH_ENDPOINT_HOST), slaat elke latere DNS-lookup
+            # (check_dns()/diagnose()) structureel stuk, want "host:poort"
+            # is geen geldige hostnaam voor getaddrinfo(). Zelfde defensieve
+            # strip als bij de api-v2-vorm hierboven.
+            log(f"WAARSCHUWING: server-endpoint '{endpoint_host}' bevat een poort — gestript naar hostnaam.")
+            endpoint_host = endpoint_host.rsplit(":", 1)[0]
         customer_slug = data.get("customer_slug", "")
         contract = "hcdash"
 
