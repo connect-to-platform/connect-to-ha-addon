@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.10"
+ADDON_VERSION     = "0.4.11"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet

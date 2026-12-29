@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.4.10"
+version: "0.4.11"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
@@ -25,6 +25,18 @@ ingress: false
 # interne lus herstelt zelf de tunnel, maar niets ving een eventuele
 # vastgelopen container zelf op.
 watchdog: http://[HOST]:8080/healthz
+
+# LET OP (29-12-2026, uitsluitend op deze test/v0.4.9-acceptatiebranch,
+# NOOIT meenemen naar main/stable): dit is precies "een apart gebouwde
+# testimage" waar connect_to.py::resolve_platform_endpoint() naar verwijst
+# -- de derde, niet-UI-instelbare vereiste om een http://-platform_endpoint
+# te mogen gebruiken. Alleen met insecure_test_mode+insecure_test_token
+# (via de UI) ÉN deze vaste container-omgevingsvariabele samen wordt een
+# onbeveiligd testeindpunt (hier: de acceptatie-Command-Center op VM160,
+# zonder TLS) geaccepteerd. Een echte klant krijgt dit nooit, want die
+# installeert vanaf de hoofd-repository/branch, niet hiervandaan.
+environment:
+  CT_ALLOW_INSECURE_TEST: "1"
 
 options:
   activation_code: ""
