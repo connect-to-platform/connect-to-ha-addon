@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.9"
+ADDON_VERSION     = "0.4.10"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -261,7 +261,14 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
     else:
         base = f"https://{endpoint}"
         url = f"{base}/api/v1/activate"
-        _host = endpoint
+        # Bevinding 29-12-2026: resolve_platform_endpoint() strip een niet-
+        # geautoriseerde "http://host:poort" terug tot kaal "host:poort"
+        # (zonder schema), dat hier dus met poort binnenkomt. Zonder deze
+        # split ging getaddrinfo() stuk op "host:poort" als hostnaam (zelfde
+        # soort fout als eerder al gefixt in het hcdash-contract hierboven,
+        # nu hier in de activatie-DNS-precheck zelf). Voor een kale hostnaam
+        # zonder poort is dit een no-op.
+        _host = endpoint.split(":")[0]
         ctx_insecure = False
 
     log(f"activatie: DNS-lookup voor {_host}…")

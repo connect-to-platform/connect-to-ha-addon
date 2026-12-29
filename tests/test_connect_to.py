@@ -598,6 +598,43 @@ def test_activate_accepts_a_plain_http_url_as_endpoint_for_insecure_testing(monk
     assert state["insecure"] is True
 
 
+def test_activate_strips_port_from_bare_host_port_endpoint_no_scheme(monkeypatch, tmp_path):
+    """Bevinding 29-12-2026 (live reproductie op VM155, v0.4.7): wanneer
+    resolve_platform_endpoint() een niet-geautoriseerde "http://host:poort"
+    terugzet, levert dat een kale "host:poort"-string op (zonder schema).
+    activate()'s else-tak (geen http(s)://-prefix) gebruikte die string
+    toen ongewijzigd als hostnaam voor getaddrinfo(), wat altijd stukliep
+    ("host:poort" is geen geldige hostnaam). Moet nu de poort negeren voor
+    de DNS-host, maar 'm wel gebruiken in de https://-basis-URL zelf."""
+    monkeypatch.setattr(mod, "STATE", str(tmp_path / "state.json"))
+    captured_hosts = []
+
+    def fake_getaddrinfo(host, port, type=None):
+        if ":" in host:
+            raise mod.socket.gaierror(-2, "Name does not resolve")
+        captured_hosts.append((host, port))
+        return [(None, None, None, None, ("1.2.3.4", port))]
+
+    _patch_activate_plumbing(monkeypatch, {
+        "tunnel_ip": "10.78.1.6", "server_public_key": "SRVPUBV2", "endpoint": "10.250.0.160:8188",
+    })
+    monkeypatch.setattr(mod.socket, "getaddrinfo", fake_getaddrinfo)
+    captured_ctx = {}
+    real_urlopen = mod.urllib.request.urlopen
+
+    def fake_urlopen_capture(req, timeout=None, context=None):
+        captured_ctx["url"] = req.full_url
+        return real_urlopen(req, timeout=timeout, context=context)
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen_capture)
+
+    state = mod.activate("ABCDEFGH234567AB", endpoint="10.250.0.160:8188")
+
+    assert captured_hosts == [("10.250.0.160", 443)]
+    assert captured_ctx["url"] == "https://10.250.0.160:8188/api/v1/activate"
+    assert state["insecure"] is False
+
+
 def test_activate_accepts_a_full_https_url_as_endpoint(monkeypatch, tmp_path):
     """Een expliciete https://-URL werkt ook (niet alleen kale hostnamen)
     en blijft gewoon de echte TLS-context gebruiken."""
