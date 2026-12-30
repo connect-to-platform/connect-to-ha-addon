@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.11"
+ADDON_VERSION     = "0.4.12"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -64,12 +64,49 @@ ADDON_VERSION     = "0.4.11"
 # netwerktoegang) ontwikkelsysteem bevestigd — zie CONN-0018-update.
 PLATFORM_ENDPOINT_DEFAULT = "api.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
-CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
+# Bevinding 30-12-2026 (praktijktest VM155, eerste echte apparaat-niveau-test
+# van een hcdash-geprovisioneerde code): deze client-zijde validatie stond nog
+# op het OUDE, enige bekende formaat (16 tekens, A-Z2-7, gen_activation_code()
+# in api-v2) en wees daardoor een ECHTE, geldige hcdash-activatiecode (32
+# lowercase hex-tekens) meteen lokaal af, nog vóór er ooit contact met de
+# server was -- exact dezelfde fout die eerder al op de server zelf gevonden
+# en gefixt is (zie app/services/activation.py::_CODE_RE, V1-nachtronde
+# 25-12-2026), hier nooit meegenomen. Zelfde verbreding hier toegepast.
+CODE_RE = re.compile(r"^[A-Z0-9]{8,64}$")
 
 # TCP-proxy: met host_network=true is HA core bereikbaar op 127.0.0.1:8123 (loopback).
 # Zo omzeilen we de HA OS-firewall die externe verbindingen naar wg0-IP:8123 weigert.
 HA_INTERNAL_HOST  = "127.0.0.1"
+# Fallback als de Supervisor-poort niet kan worden opgevraagd (zie
+# resolve_ha_core_port() hieronder) — bevinding 29-12-2026: deze was hiervoor
+# een harde constante, terwijl HA core zelf een andere, door de beheerder
+# instelbare poort kan gebruiken (bv. 80 i.p.v. 8123). Op een testomgeving
+# waar dit zo was ingesteld, gaf dat "Connection refused" ondanks een
+# geslaagde WireGuard-verbinding.
 HA_INTERNAL_PORT  = 8123
+
+
+def resolve_ha_core_port() -> int:
+    """Vraagt HA core's echte, door de beheerder ingestelde poort op via de
+    Supervisor-API (altijd lokaal bereikbaar vanuit een add-on, met de door
+    HA zelf geïnjecteerde SUPERVISOR_TOKEN) i.p.v. 8123 te blijven aannemen.
+    Valt terug op HA_INTERNAL_PORT bij elke fout (ontbrekend token,
+    netwerkfout, onverwacht antwoord) — nooit een reden om te crashen."""
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        return HA_INTERNAL_PORT
+    try:
+        req = urllib.request.Request(
+            "http://supervisor/core/info",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        port = int(payload.get("data", {}).get("port", HA_INTERNAL_PORT))
+        return port if 1 <= port <= 65535 else HA_INTERNAL_PORT
+    except Exception as exc:
+        log(f"HA core-poort opvragen bij Supervisor mislukt, val terug op {HA_INTERNAL_PORT}: {exc}")
+        return HA_INTERNAL_PORT
 
 # Watchdog-timing
 # Eerste handshake mag HANDSHAKE_GRACE_S seconden duren (NAT setup, roaming).
@@ -646,16 +683,17 @@ def proxy_up(tunnel_ip: str) -> None:
     """
     global _PROXY_SERVER
     proxy_down()
+    ha_port = resolve_ha_core_port()
     with _PROXY_LOCK:
-        p = ProxyServer(tunnel_ip, HA_INTERNAL_HOST, HA_INTERNAL_PORT)
+        p = ProxyServer(tunnel_ip, HA_INTERNAL_HOST, ha_port)
         try:
             p.start()
             _PROXY_SERVER = p
         except OSError as exc:
             if exc.errno == 98:  # EADDRINUSE
                 log(
-                    f"HA-proxy: poort {HA_INTERNAL_PORT} al in gebruik op {tunnel_ip} "
-                    f"(HA core luistert al op 0.0.0.0:{HA_INTERNAL_PORT} — geen proxy nodig, "
+                    f"HA-proxy: poort {ha_port} al in gebruik op {tunnel_ip} "
+                    f"(HA core luistert al op 0.0.0.0:{ha_port} — geen proxy nodig, "
                     f"Caddy verbindt rechtstreeks)"
                 )
             else:

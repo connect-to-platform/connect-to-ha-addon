@@ -26,7 +26,26 @@ def test_status_health_contract():
         "handshake", "attempts", "last_tick",
     }
     assert mod.CODE_RE.fullmatch("ABCDEFGH234567AB")
-    assert not mod.CODE_RE.fullmatch("ABCDEFGH234567A")
+    # Verbreed 30-12-2026 (praktijktest VM155): ook een echte, 32-tekens
+    # hcdash-geprovisioneerde code (lowercase hex, na .upper() hier getest)
+    # moet lokaal geaccepteerd worden -- vóór deze fix weigerde de add-on
+    # zelf zo'n geldige code al, nog vóór enig serververzoek.
+    assert mod.CODE_RE.fullmatch("86861FDD40F3F20BABCCE06301284E22")
+    assert not mod.CODE_RE.fullmatch("SHORT")
+    assert not mod.CODE_RE.fullmatch("HEEFT-EEN-ONGELDIG-TEKEN-ERIN!!")
+
+
+def test_get_activation_code_accepts_real_hcdash_format():
+    """Reproductie van de daadwerkelijke praktijktest-fout (VM155, 30-12-2026):
+    een echte, bij een echte proefklant uitgegeven hcdash-activatiecode werd
+    door deze functie geweigerd vóór er ooit contact met de server was."""
+    assert mod.get_activation_code({"activation_code": "86861fdd40f3f20babcce06301284e22"}) == "86861FDD40F3F20BABCCE06301284E22"
+    assert mod.get_activation_code({"activation_code": ""}) is None
+    try:
+        mod.get_activation_code({"activation_code": "TE-KORT"})
+        assert False, "had ValueError moeten geven"
+    except ValueError:
+        pass
 
 
 # ── diagnose(): onderscheid tussen oorzaken van verbindingsverlies ──────────
@@ -742,3 +761,45 @@ def test_config_yaml_watchdog_port_matches_healthz_server_port():
         f"config.yaml watchdog-poort ({config_port}) komt niet overeen met de "
         f"/healthz-serverpoort in connect_to.py ({server_port})"
     )
+
+
+def test_resolve_ha_core_port_falls_back_without_supervisor_token(monkeypatch):
+    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
+    assert mod.resolve_ha_core_port() == mod.HA_INTERNAL_PORT
+
+
+def test_resolve_ha_core_port_uses_supervisor_api_value(monkeypatch):
+    """Bevinding 29-12-2026 (acceptatie-VM155): HA core kan door de beheerder
+    op een andere poort dan 8123 gezet zijn (bv. 80). Een hardgecodeerde
+    8123 leidt dan tot 'Connection refused' ondanks een geslaagde
+    WireGuard-verbinding. De add-on moet de echte poort bij de Supervisor
+    opvragen i.p.v. 8123 aan te nemen."""
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "test-token")
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps({"data": {"port": 80}}).encode("utf-8")
+
+    def fake_urlopen(req, timeout=5):
+        assert req.full_url == "http://supervisor/core/info"
+        assert req.headers.get("Authorization") == "Bearer test-token"
+        return FakeResponse()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    assert mod.resolve_ha_core_port() == 80
+
+
+def test_resolve_ha_core_port_falls_back_on_supervisor_error(monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "test-token")
+
+    def fake_urlopen(req, timeout=5):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    assert mod.resolve_ha_core_port() == mod.HA_INTERNAL_PORT
