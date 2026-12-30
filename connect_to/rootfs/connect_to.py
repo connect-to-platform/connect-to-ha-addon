@@ -35,7 +35,7 @@ STATUS = {
 }
 LOCK = threading.Lock()
 
-ADDON_VERSION     = "0.4.7"
+ADDON_VERSION     = "0.4.12"
 # Bevinding 23-12-2026 (zie docs/HERMES_INTEGRATION_FINDINGS.md §3,
 # bevestigd nog openstaand op 27-12-2026): deze waarde was een harde
 # constante op gerard.connect-to.nl — zijn PERSOONLIJKE klantadres, niet
@@ -64,12 +64,49 @@ ADDON_VERSION     = "0.4.7"
 # netwerktoegang) ontwikkelsysteem bevestigd — zie CONN-0018-update.
 PLATFORM_ENDPOINT_DEFAULT = "api.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
-CODE_RE = re.compile(r"^[A-Z2-7]{16}$")
+# Bevinding 30-12-2026 (praktijktest VM155, eerste echte apparaat-niveau-test
+# van een hcdash-geprovisioneerde code): deze client-zijde validatie stond nog
+# op het OUDE, enige bekende formaat (16 tekens, A-Z2-7, gen_activation_code()
+# in api-v2) en wees daardoor een ECHTE, geldige hcdash-activatiecode (32
+# lowercase hex-tekens) meteen lokaal af, nog vóór er ooit contact met de
+# server was -- exact dezelfde fout die eerder al op de server zelf gevonden
+# en gefixt is (zie app/services/activation.py::_CODE_RE, V1-nachtronde
+# 25-12-2026), hier nooit meegenomen. Zelfde verbreding hier toegepast.
+CODE_RE = re.compile(r"^[A-Z0-9]{8,64}$")
 
 # TCP-proxy: met host_network=true is HA core bereikbaar op 127.0.0.1:8123 (loopback).
 # Zo omzeilen we de HA OS-firewall die externe verbindingen naar wg0-IP:8123 weigert.
 HA_INTERNAL_HOST  = "127.0.0.1"
+# Fallback als de Supervisor-poort niet kan worden opgevraagd (zie
+# resolve_ha_core_port() hieronder) — bevinding 29-12-2026: deze was hiervoor
+# een harde constante, terwijl HA core zelf een andere, door de beheerder
+# instelbare poort kan gebruiken (bv. 80 i.p.v. 8123). Op een testomgeving
+# waar dit zo was ingesteld, gaf dat "Connection refused" ondanks een
+# geslaagde WireGuard-verbinding.
 HA_INTERNAL_PORT  = 8123
+
+
+def resolve_ha_core_port() -> int:
+    """Vraagt HA core's echte, door de beheerder ingestelde poort op via de
+    Supervisor-API (altijd lokaal bereikbaar vanuit een add-on, met de door
+    HA zelf geïnjecteerde SUPERVISOR_TOKEN) i.p.v. 8123 te blijven aannemen.
+    Valt terug op HA_INTERNAL_PORT bij elke fout (ontbrekend token,
+    netwerkfout, onverwacht antwoord) — nooit een reden om te crashen."""
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        return HA_INTERNAL_PORT
+    try:
+        req = urllib.request.Request(
+            "http://supervisor/core/info",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        port = int(payload.get("data", {}).get("port", HA_INTERNAL_PORT))
+        return port if 1 <= port <= 65535 else HA_INTERNAL_PORT
+    except Exception as exc:
+        log(f"HA core-poort opvragen bij Supervisor mislukt, val terug op {HA_INTERNAL_PORT}: {exc}")
+        return HA_INTERNAL_PORT
 
 # Watchdog-timing
 # Eerste handshake mag HANDSHAKE_GRACE_S seconden duren (NAT setup, roaming).
@@ -194,20 +231,41 @@ def resolve_platform_endpoint(opts: dict) -> str:
     in plaats van een hostnaam zou anders zijn activatiecode in platte
     tekst versturen. Daarom wordt een http://-endpoint hier altijd
     teruggezet naar een kale hostnaam (→ activate() valt dan terug op zijn
-    eigen, altijd-https-standaardgedrag) TENZIJ BEIDE aparte, bewust
-    verborgen (alleen via schema, niet in de standaard-UI) velden gezet
-    zijn: insecure_test_mode=true ÉN een niet-lege insecure_test_token.
-    Die token wordt nergens tegen gevalideerd — het doel is uitsluitend
-    twee aparte, bewuste handelingen vereisen, geen echte authenticatie."""
+    eigen, altijd-https-standaardgedrag) TENZIJ ALLE DRIE gezet zijn:
+    insecure_test_mode=true, een niet-lege insecure_test_token, ÉN de
+    container-omgevingsvariabele CT_ALLOW_INSECURE_TEST=1.
+
+    28-12-2026 (Gerards nachtopdracht, "controleer dat insecure_test_mode
+    in productie onmogelijk actief kan zijn"): de eerdere code-opmerking
+    beweerde dat `insecure_test_mode`/`insecure_test_token` "bewust
+    verborgen, alleen via schema, niet in de standaard-UI" waren. Dat
+    klopt niet — Home Assistant kent geen mechanisme om losse optionele
+    schemavelden te verbergen in de Configuratie-tab; beide velden zijn
+    gewoon zichtbaar/instelbaar voor iedere installateur, ook een echte
+    klant. De tweevoudige vlag bood dus wel een bewuste-handeling-
+    drempel, maar geen harde onmogelijkheid in productie. Derde vereiste
+    toegevoegd: CT_ALLOW_INSECURE_TEST=1 als OMGEVINGSVARIABELE van de
+    container zelf — dat is NIET instelbaar via de Supervisor-UI/
+    `options`/`schema` (alleen via een eigen, apart gebouwde image of
+    expliciete `environment:`-sectie in config.yaml, dus uitsluitend
+    door wie de image zelf bouwt/draait, nooit door een klant die de
+    publieke add-on installeert). Token wordt nergens tegen
+    gevalideerd — het doel is uitsluitend bewuste, aparte handelingen
+    vereisen, geen echte authenticatie."""
     endpoint = str(opts.get("platform_endpoint") or "").strip() or PLATFORM_ENDPOINT_DEFAULT
     if endpoint.startswith("http://"):
-        authorized = bool(opts.get("insecure_test_mode")) and bool(str(opts.get("insecure_test_token") or "").strip())
+        authorized = (
+            bool(opts.get("insecure_test_mode"))
+            and bool(str(opts.get("insecure_test_token") or "").strip())
+            and os.environ.get("CT_ALLOW_INSECURE_TEST") == "1"
+        )
         if not authorized:
             log(
                 "WAARSCHUWING: platform_endpoint begint met http://, maar "
-                "insecure_test_mode+insecure_test_token zijn niet allebei "
-                "gezet — onbeveiligde verbindingen worden nooit impliciet "
-                "toegestaan. Val terug op https voor dezelfde hostnaam."
+                "insecure_test_mode+insecure_test_token+CT_ALLOW_INSECURE_TEST "
+                "zijn niet alle drie gezet — onbeveiligde verbindingen worden "
+                "nooit impliciet toegestaan. Val terug op https voor dezelfde "
+                "hostnaam."
             )
             endpoint = endpoint[len("http://"):]
         else:
@@ -240,7 +298,14 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
     else:
         base = f"https://{endpoint}"
         url = f"{base}/api/v1/activate"
-        _host = endpoint
+        # Bevinding 29-12-2026: resolve_platform_endpoint() strip een niet-
+        # geautoriseerde "http://host:poort" terug tot kaal "host:poort"
+        # (zonder schema), dat hier dus met poort binnenkomt. Zonder deze
+        # split ging getaddrinfo() stuk op "host:poort" als hostnaam (zelfde
+        # soort fout als eerder al gefixt in het hcdash-contract hierboven,
+        # nu hier in de activatie-DNS-precheck zelf). Voor een kale hostnaam
+        # zonder poort is dit een no-op.
+        _host = endpoint.split(":")[0]
         ctx_insecure = False
 
     log(f"activatie: DNS-lookup voor {_host}…")
@@ -313,7 +378,18 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
         missing = required - set(data)
         if missing:
             raise RuntimeError(f"server-antwoord mist velden: {missing}")
-        server_public, endpoint_host, endpoint_port = data["server_public"], data["endpoint"], int(data["port"])
+        server_public, endpoint_port = data["server_public"], int(data["port"])
+        endpoint_host = str(data["endpoint"])
+        if ":" in endpoint_host:
+            # Dit veld hoort een kale hostnaam te zijn (de poort komt apart
+            # via `port` hierboven) — maar als de server hem toch met een
+            # ingebakken poort stuurt (bv. een verkeerd ingestelde
+            # HCDASH_ENDPOINT_HOST), slaat elke latere DNS-lookup
+            # (check_dns()/diagnose()) structureel stuk, want "host:poort"
+            # is geen geldige hostnaam voor getaddrinfo(). Zelfde defensieve
+            # strip als bij de api-v2-vorm hierboven.
+            log(f"WAARSCHUWING: server-endpoint '{endpoint_host}' bevat een poort — gestript naar hostnaam.")
+            endpoint_host = endpoint_host.rsplit(":", 1)[0]
         customer_slug = data.get("customer_slug", "")
         contract = "hcdash"
 
@@ -423,6 +499,26 @@ def heartbeat(state: dict) -> bool:
         log("heartbeat overgeslagen: geen token (token-migratie loopt of mislukt)")
         return False
     endpoint = state.get("endpoint", PLATFORM_ENDPOINT_DEFAULT)
+    # 28-12-2026, gecorrigeerd (Gerards nachtopdracht — "verificatie van de
+    # heartbeat-fix zonder afhankelijkheid van de tijdelijke poort-80-
+    # oplossing" bracht dit aan het licht): state["port"] betekent NIET
+    # hetzelfde voor elk contract. Bij het "api-v2"-contract komt het uit
+    # een samengevoegde "host:port"-endpointstring die door die server
+    # bewust als HTTP(S)-contactadres bedoeld is — daar hoort het wél in
+    # de heartbeat-URL. Bij het "hcdash"-contract (VM160-acceptatie,
+    # productie) is het DEZELFDE waarde als hcdash's eigen HCDASH_WG_PORT
+    # (standaard 51820) — de WireGuard-UDP-poort voor de peerconfig, nooit
+    # een HTTP-poort. Een eerdere versie van deze fix (commit f3b6fff)
+    # voegde state["port"] voor BEIDE contracten toe aan de heartbeat-URL;
+    # voor "hcdash" gaf dat een kapotte URL als https://host:51820/... —
+    # een TCP/HTTPS-verbinding naar een UDP-WireGuard-poort, die altijd
+    # faalt. hcdash's eigen architectuur verwacht hier juist GEEN
+    # expliciete poort: Caddy front steeds de standaardpoorten (443 voor
+    # https, 80 voor de bewuste insecure_test_mode-uitzondering) — de
+    # kale hostnaam met het schema-standaardgedrag is hier correct, zoals
+    # vóór f3b6fff.
+    port = state.get("port") if state.get("contract") == "api-v2" else None
+    netloc = f"{endpoint}:{port}" if port else endpoint
     # Zelfde http(s)-keuze als bij activate() hierboven onthouden (zie de
     # toelichting bij "insecure" in de state-opbouw) — anders zou een
     # geslaagde onbeveiligde testactivatie bij elke heartbeat alsnog een
@@ -434,14 +530,14 @@ def heartbeat(state: dict) -> bool:
     # v0.4.4: valt dan terug op "hcdash", het oude, enige gedrag).
     if state.get("contract") == "api-v2":
         slug = state.get("customer_slug", "")
-        url = f"{scheme}://{endpoint}/api/v2/customers/{slug}/heartbeat"
+        url = f"{scheme}://{netloc}/api/v2/customers/{slug}/heartbeat"
         body = json.dumps({"heartbeat_token": token}, separators=(",", ":")).encode()
         headers = {
             "Content-Type": "application/json",
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
         }
     else:
-        url = f"{scheme}://{endpoint}/api/v1/heartbeat"
+        url = f"{scheme}://{netloc}/api/v1/heartbeat"
         body = json.dumps(
             {"tunnel_ip": state.get("address", "").split("/")[0],
              "addon_version": ADDON_VERSION},
@@ -587,16 +683,17 @@ def proxy_up(tunnel_ip: str) -> None:
     """
     global _PROXY_SERVER
     proxy_down()
+    ha_port = resolve_ha_core_port()
     with _PROXY_LOCK:
-        p = ProxyServer(tunnel_ip, HA_INTERNAL_HOST, HA_INTERNAL_PORT)
+        p = ProxyServer(tunnel_ip, HA_INTERNAL_HOST, ha_port)
         try:
             p.start()
             _PROXY_SERVER = p
         except OSError as exc:
             if exc.errno == 98:  # EADDRINUSE
                 log(
-                    f"HA-proxy: poort {HA_INTERNAL_PORT} al in gebruik op {tunnel_ip} "
-                    f"(HA core luistert al op 0.0.0.0:{HA_INTERNAL_PORT} — geen proxy nodig, "
+                    f"HA-proxy: poort {ha_port} al in gebruik op {tunnel_ip} "
+                    f"(HA core luistert al op 0.0.0.0:{ha_port} — geen proxy nodig, "
                     f"Caddy verbindt rechtstreeks)"
                 )
             else:
