@@ -3,3 +3,6 @@ __pycache__/
 *.pyo
 .pytest_cache/
 *.egg-info/
+/channels/
+connect_to-*.tar.gz
+connect_to/config.yaml.bak-*
