@@ -64,6 +64,24 @@ ADDON_VERSION     = "0.4.12"
 # netwerktoegang) ontwikkelsysteem bevestigd — zie CONN-0018-update.
 PLATFORM_ENDPOINT_DEFAULT = "api.connect-to.nl"
 KEEPALIVE_DEFAULT = 25
+# CONN-0043 (2027-01-01): een optioneel, extra vertrouwd CA-certificaat
+# voor interne/acceptatieomgevingen die geen publiek vertrouwd certificaat
+# kunnen krijgen (bv. VM160). Laadt uitsluitend EXTRA naast de normale
+# systeem-CA's (load_verify_locations voegt toe, vervangt niets) -- een
+# productie-installatie heeft nooit een /ssl/connect_to_ca.pem en merkt
+# hier dus niets van. Vereist `map: ["ssl:ro"]` in config.yaml.
+EXTRA_CA_PATH = "/ssl/connect_to_ca.pem"
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if os.path.isfile(EXTRA_CA_PATH):
+        try:
+            ctx.load_verify_locations(cafile=EXTRA_CA_PATH)
+            log(f"extra vertrouwd CA-certificaat geladen: {EXTRA_CA_PATH}")
+        except ssl.SSLError as exc:
+            log(f"WAARSCHUWING: extra CA-certificaat {EXTRA_CA_PATH} kon niet geladen worden: {exc}")
+    return ctx
 # Bevinding 30-12-2026 (praktijktest VM155, eerste echte apparaat-niveau-test
 # van een hcdash-geprovisioneerde code): deze client-zijde validatie stond nog
 # op het OUDE, enige bekende formaat (16 tekens, A-Z2-7, gen_activation_code()
@@ -345,7 +363,7 @@ def activate(code: str, endpoint: str = PLATFORM_ENDPOINT_DEFAULT) -> dict:
             "User-Agent": f"connect-to-addon/{ADDON_VERSION}",
         },
     )
-    ctx = None if ctx_insecure else ssl.create_default_context()
+    ctx = None if ctx_insecure else build_ssl_context()
     try:
         with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
             data = json.load(resp)
@@ -524,7 +542,7 @@ def heartbeat(state: dict) -> bool:
     # geslaagde onbeveiligde testactivatie bij elke heartbeat alsnog een
     # https-verzoek sturen naar een server die alleen http aanbiedt.
     scheme = "http" if state.get("insecure") else "https"
-    ctx = None if state.get("insecure") else ssl.create_default_context()
+    ctx = None if state.get("insecure") else build_ssl_context()
     # Zelfde onderscheid als in activate() hierboven — welk contract bij
     # deze activatie is herkend (ontbrekend bij een state.json van vóór
     # v0.4.4: valt dan terug op "hcdash", het oude, enige gedrag).

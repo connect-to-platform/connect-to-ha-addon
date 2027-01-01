@@ -18,6 +18,14 @@ kernel_modules: true
 host_network: true
 ingress: false
 
+# CONN-0043 (2027-01-01): alleen-lezen toegang tot /ssl, zodat een optioneel
+# extra vertrouwd CA-certificaat (/ssl/connect_to_ca.pem) geladen kan worden
+# voor omgevingen zonder publiek vertrouwd certificaat (zie connect_to.py::
+# build_ssl_context). Een normale installatie heeft dat bestand niet en
+# merkt hier niets van.
+map:
+  - ssl:ro
+
 # Laatste redmiddel, naast de eigen interne herstellus in connect_to.py:
 # als de Docker-HEALTHCHECK (curl /healthz) langdurig "unhealthy" blijft
 # rapporteren, herstart Supervisor de hele container. Dit stond eerder niet

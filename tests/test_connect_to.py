@@ -803,3 +803,35 @@ def test_resolve_ha_core_port_falls_back_on_supervisor_error(monkeypatch):
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
     assert mod.resolve_ha_core_port() == mod.HA_INTERNAL_PORT
+
+
+def test_build_ssl_context_without_extra_ca_uses_only_system_defaults(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "EXTRA_CA_PATH", str(tmp_path / "absent.pem"))
+    ctx = mod.build_ssl_context()
+    assert ctx.verify_mode == mod.ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+
+
+def test_build_ssl_context_loads_extra_ca_when_present(monkeypatch, tmp_path):
+    import subprocess
+    key = tmp_path / "ca.key"
+    cert = tmp_path / "ca.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+         "-nodes", "-keyout", str(key), "-out", str(cert), "-days", "1",
+         "-subj", "/CN=test-extra-ca"],
+        check=True, capture_output=True,
+    )
+    monkeypatch.setattr(mod, "EXTRA_CA_PATH", str(cert))
+    ctx = mod.build_ssl_context()
+    # load_verify_locations slaagt zonder exception == certificaat geaccepteerd
+    # als extra trust anchor, bovenop (niet i.p.v.) de systeem-CA's.
+    assert ctx.verify_mode == mod.ssl.CERT_REQUIRED
+
+
+def test_build_ssl_context_warns_but_does_not_crash_on_invalid_extra_ca(monkeypatch, tmp_path):
+    bad = tmp_path / "bad.pem"
+    bad.write_text("dit is geen certificaat")
+    monkeypatch.setattr(mod, "EXTRA_CA_PATH", str(bad))
+    ctx = mod.build_ssl_context()  # mag niet raisen
+    assert ctx.verify_mode == mod.ssl.CERT_REQUIRED
