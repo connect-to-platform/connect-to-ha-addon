@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.4.13"
+version: "0.4.14"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
@@ -18,6 +18,15 @@ kernel_modules: true
 host_network: true
 ingress: false
 
+# CONN-0044 (2027-01-01): zonder deze vlag geeft de Supervisor-API altijd
+# 403 Forbidden op http://supervisor/core/info, waardoor
+# resolve_ha_core_port() in connect_to.py nooit de echte HA-coreport kan
+# opvragen en altijd stil terugvalt op de HA_INTERNAL_PORT-default (8123)
+# -- op VM155 (acceptatietest) staat HA core echt op poort 80, wat zonder
+# deze vlag een onzichtbare "Connection refused" op de proxy gaf, ook al
+# meldde de add-on zelf een geslaagde activatie/WireGuard-verbinding.
+homeassistant_api: true
+
 # CONN-0043 (2027-01-01): alleen-lezen toegang tot /ssl, zodat een optioneel
 # extra vertrouwd CA-certificaat (/ssl/connect_to_ca.pem) geladen kan worden
 # voor omgevingen zonder publiek vertrouwd certificaat (zie connect_to.py::
@@ -33,18 +42,6 @@ map:
 # interne lus herstelt zelf de tunnel, maar niets ving een eventuele
 # vastgelopen container zelf op.
 watchdog: http://[HOST]:8080/healthz
-
-# LET OP (29-12-2026, uitsluitend op deze test/v0.4.9-acceptatiebranch,
-# NOOIT meenemen naar main/stable): dit is precies "een apart gebouwde
-# testimage" waar connect_to.py::resolve_platform_endpoint() naar verwijst
-# -- de derde, niet-UI-instelbare vereiste om een http://-platform_endpoint
-# te mogen gebruiken. Alleen met insecure_test_mode+insecure_test_token
-# (via de UI) ÉN deze vaste container-omgevingsvariabele samen wordt een
-# onbeveiligd testeindpunt (hier: de acceptatie-Command-Center op VM160,
-# zonder TLS) geaccepteerd. Een echte klant krijgt dit nooit, want die
-# installeert vanaf de hoofd-repository/branch, niet hiervandaan.
-environment:
-  CT_ALLOW_INSECURE_TEST: "1"
 
 options:
   activation_code: ""
