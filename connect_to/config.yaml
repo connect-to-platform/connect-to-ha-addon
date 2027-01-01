@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.4.15"
+version: "0.4.16"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
@@ -25,7 +25,14 @@ ingress: false
 # -- op VM155 (acceptatietest) staat HA core echt op poort 80, wat zonder
 # deze vlag een onzichtbare "Connection refused" op de proxy gaf, ook al
 # meldde de add-on zelf een geslaagde activatie/WireGuard-verbinding.
+# Bevinding (2027-01-01, na eerste poging): homeassistant_api alleen was
+# niet genoeg -- /core/info bleef 403 geven. hassio_api (Supervisor-eigen
+# managementendpoints, incl. /core/info) is de daadwerkelijk vereiste vlag;
+# homeassistant_api blijft staan voor eventuele toekomstige /core/api/*-
+# aanroepen (HA Core's eigen REST-API), maar is voor déze aanroep niet
+# nodig. Beide onschadelijk om samen aan te houden.
 homeassistant_api: true
+hassio_api: true
 
 # CONN-0043 (2027-01-01): alleen-lezen toegang tot /ssl, zodat een optioneel
 # extra vertrouwd CA-certificaat (/ssl/connect_to_ca.pem) geladen kan worden
