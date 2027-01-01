@@ -1,5 +1,5 @@
 name: "Connect-To"
-version: "0.4.14"
+version: "0.4.15"
 slug: "connect_to"
 description: "Zelfstandige WireGuard-tunnel voor externe toegang tot Home Assistant via connect-to.nl"
 url: "https://connect-to.nl"
@@ -42,6 +42,15 @@ map:
 # interne lus herstelt zelf de tunnel, maar niets ving een eventuele
 # vastgelopen container zelf op.
 watchdog: http://[HOST]:8080/healthz
+
+# CONN-0045 (2027-01-01): `environment: CT_ALLOW_INSECURE_TEST: "1"` bewust
+# verwijderd op Gerards expliciete opdracht ("verwijder tijdelijke test-
+# workarounds") -- dit was de derde, niet-UI-instelbare vereiste die
+# resolve_platform_endpoint() een onbeveiligd http://-testeindpunt liet
+# accepteren. Zonder deze vlag valt een expliciete "http://"-
+# platform_endpoint altijd terug op https, ook met insecure_test_mode+
+# insecure_test_token gezet -- er bestaat nu geen enkele weg meer naar
+# onbeveiligd verkeer op deze branch.
 
 options:
   activation_code: ""
